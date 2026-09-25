@@ -1,0 +1,685 @@
+"""Firebase project automation, in one file.
+
+Commands:
+    python3 firebase_automation.py setup you@gmail.com [--project-id quickrestowebproject]
+                                                       [--name QuickRestoWebProject] [--region us-central1]
+        Create and configure a Firebase project owned by a Gmail account: project, Firebase, APIs,
+        service-account key, Anonymous + Google sign-in, authorized domain, Realtime Database.
+
+    python3 firebase_automation.py consent PROJECT_ID [--shots DIR]
+        Add Firebase to an existing Google Cloud project through the console, accepting the terms
+        (the one-time step Google's API refuses to do for a fresh account).
+
+    python3 firebase_automation.py interactive
+        Prompted mode for an existing project, using a service-account key (auth via the API,
+        which needs billing on the project).
+
+As a library:
+    from firebase_automation import setup_account
+    setup_account("you@gmail.com")
+
+First run creates a local .venv and installs its own dependencies. Sign-in happens once through
+gcloud and once in the Chrome window the console steps open; both sessions are remembered.
+"""
+import argparse
+import base64
+import importlib.util
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+import venv
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlparse
+
+# ----------------- DEPENDENCIES -----------------
+REQUIRED_PACKAGES = {"google-auth": "google.auth", "requests": "requests", "selenium": "selenium"}
+VENV_DIR = Path(__file__).parent / ".venv"
+
+
+def is_installed(module: str) -> bool:
+    try:
+        return importlib.util.find_spec(module) is not None
+    except ModuleNotFoundError:  # a dotted name whose parent package is absent
+        return False
+
+
+def ensure_dependencies():
+    """Install what's missing. Outside a venv (Homebrew Python blocks pip), build .venv and re-run inside it."""
+    missing = [pkg for pkg, module in REQUIRED_PACKAGES.items() if not is_installed(module)]
+    if not missing:
+        return
+    if sys.prefix != sys.base_prefix:  # already inside a venv
+        print(f"Installing missing dependencies: {', '.join(missing)}...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "-q", *missing])
+        return
+    if not VENV_DIR.exists():
+        print(f"Creating {VENV_DIR.name}...")
+        venv.create(VENV_DIR, with_pip=True)
+    python = str(VENV_DIR / "bin" / "python")
+    print(f"Installing missing dependencies: {', '.join(missing)}...")
+    subprocess.check_call([python, "-m", "pip", "install", "-q", *missing])
+    os.execv(python, [python, *sys.argv])
+
+
+ensure_dependencies()
+
+import requests
+from google.auth.transport.requests import Request
+from google.oauth2 import service_account
+from selenium import webdriver
+from selenium.webdriver import ActionChains
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+
+# ----------------- MASTER CONFIGURATION -----------------
+# Dedicated URL to whitelist in every target customer project
+DEFAULT_AUTHORIZED_URL = "https://confiweb.netlify.app"
+
+# APIs enabled on a newly created project
+REQUIRED_APIS = [
+    "firebase.googleapis.com",
+    "identitytoolkit.googleapis.com",
+    "firebasedatabase.googleapis.com",
+    "iam.googleapis.com",
+    "cloudresourcemanager.googleapis.com",
+]
+
+# Service account created in the new project; its key is downloaded to disk
+SERVICE_ACCOUNT_ID = "firebase-automation"
+SERVICE_ACCOUNT_ROLES = [
+    "roles/firebaseauth.admin",
+    "roles/firebasedatabase.admin",
+    "roles/serviceusage.serviceUsageConsumer",
+]
+
+# Your team's central master Firebase project to record step reports
+MASTER_PROJECT_ID = "your-master-firebase-project"
+MASTER_KEY_PATH = "path/to/master-service-account.json"
+MASTER_RTDB_URL = "https://your-master-firebase-project-default-rtdb.firebaseio.com"
+
+# Browser (console) steps
+CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+DEBUG_PORT = 9222
+PROFILE_DIR = Path(__file__).parent / ".chrome-profile"
+SHOTS_DIR = Path(__file__).parent / "selenium_shots"
+CONSOLE_URL = "https://console.firebase.google.com/u/0/project/{project_id}/overview"
+AUTH_BASE = "https://console.firebase.google.com/u/0/project/{project_id}/authentication"
+SIGN_IN_TIMEOUT = 300
+MAX_STEPS = 40
+# Buttons to click while adding Firebase, in priority order
+BUTTON_LABELS = ["Add Firebase", "I accept", "Accept", "Agree", "Continue", "Create project",
+                 "Confirm plan", "Get started"]
+
+EMAIL_RE = re.compile(r"^[^@\s]+@gmail\.com$", re.IGNORECASE)
+# --------------------------------------------------------
+
+
+class AuditReporter:
+    """Handles logging step states to the master Firebase Realtime Database."""
+    def __init__(self, master_db_url: str, master_key_path: str, customer_slug: str):
+        self.master_db_url = master_db_url.rstrip("/")
+        self.customer_slug = customer_slug
+        self.enabled = os.path.exists(master_key_path)
+        if not self.enabled:
+            print(f"[Info] Master key not found at '{master_key_path}'; audit logging skipped.\n")
+            return
+
+        creds = service_account.Credentials.from_service_account_file(
+            master_key_path,
+            scopes=["https://www.googleapis.com/auth/userinfo.email", "https://www.googleapis.com/auth/firebase.database"]
+        )
+        creds.refresh(Request())
+        self.token = creds.token
+
+    def log_step(self, step_name: str, step_state: str, details: dict = None):
+        """
+        step_state: PENDING | RUNNING | SUCCESS | FAILED
+        """
+        if not self.enabled:
+            return
+        timestamp = datetime.now(timezone.utc).isoformat()
+        payload = {
+            "step_name": step_name,
+            "step_state": step_state,
+            "timestamp": timestamp,
+            "details": details or {}
+        }
+
+        # Write directly to: /customer_onboarding/{customer_slug}/steps/{step_name}.json
+        url = f"{self.master_db_url}/customer_onboarding/{self.customer_slug}/steps/{step_name}.json?access_token={self.token}"
+        try:
+            res = requests.put(url, json=payload, timeout=10)
+            if not res.ok:
+                print(f"[Warning] Failed to log step state to master DB: {res.text}")
+        except Exception as e:
+            print(f"[Warning] Failed to communicate with master DB: {e}")
+
+
+def slugify(text: str) -> str:
+    return re.sub(r'[^a-zA-Z0-9_-]', '_', text.strip().lower())
+
+
+def extract_hostname(url_or_domain: str) -> str:
+    cleaned = url_or_domain.strip()
+    if not cleaned:
+        return ""
+    if not cleaned.startswith(("http://", "https://")):
+        cleaned = f"https://{cleaned}"
+    try:
+        return urlparse(cleaned).hostname or ""
+    except Exception:
+        return url_or_domain.strip()
+
+
+# ----------------- GOOGLE APIs -----------------
+def check(res: requests.Response) -> requests.Response:
+    if not res.ok:
+        raise Exception(f"HTTP {res.status_code}: {res.text}")
+    return res
+
+
+def wait_operation(api_base: str, name: str, headers: dict, timeout: int = 300):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        res = requests.get(f"{api_base}/{name}", headers=headers, timeout=30)
+        res.raise_for_status()
+        op = res.json()
+        if op.get("done"):
+            if "error" in op:
+                raise Exception(op["error"])
+            return op
+        time.sleep(3)
+    raise TimeoutError(f"Operation {name} timed out")
+
+
+def start_operation(url: str, api_base: str, headers: dict, body: dict):
+    """POST a long-running request and wait for it. A 409 means it already exists."""
+    res = requests.post(url, headers=headers, json=body, timeout=30)
+    if res.status_code == 409:
+        return
+    check(res)
+    wait_operation(api_base, res.json()["name"], headers)
+
+
+def grant_roles(project_id: str, email: str, headers: dict):
+    crm = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
+    member = f"serviceAccount:{email}"
+    for _ in range(5):  # a new service account can take a few seconds to propagate
+        policy = check(requests.post(f"{crm}:getIamPolicy", headers=headers, json={}, timeout=30)).json()
+        bindings = policy.setdefault("bindings", [])
+        for role in SERVICE_ACCOUNT_ROLES:
+            binding = next((b for b in bindings if b["role"] == role), None)
+            if binding is None:
+                bindings.append({"role": role, "members": [member]})
+            elif member not in binding["members"]:
+                binding["members"].append(member)
+        res = requests.post(f"{crm}:setIamPolicy", headers=headers, json={"policy": policy}, timeout=30)
+        if res.ok:
+            return
+        time.sleep(3)
+    check(res)
+
+
+def download_service_account_key(project_id: str, headers: dict, key_path: str):
+    if os.path.exists(key_path):  # don't mint a new key on every re-run
+        return
+    iam = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts"
+    email = f"{SERVICE_ACCOUNT_ID}@{project_id}.iam.gserviceaccount.com"
+    res = requests.post(iam, headers=headers, timeout=30, json={
+        "accountId": SERVICE_ACCOUNT_ID,
+        "serviceAccount": {"displayName": "Firebase Automation"},
+    })
+    if res.status_code != 409:
+        check(res)
+    grant_roles(project_id, email, headers)
+    res = check(requests.post(f"{iam}/{email}/keys", headers=headers, json={}, timeout=30))
+    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(base64.b64decode(res.json()["privateKeyData"]))
+
+
+def create_firebase_project(project_id: str, display_name: str, headers: dict, key_path: str):
+    crm = "https://cloudresourcemanager.googleapis.com/v3"
+    fb = "https://firebase.googleapis.com/v1beta1"
+    su = "https://serviceusage.googleapis.com/v1"
+    # Creating the project and enabling its first APIs can't be billed to the project itself
+    # (it doesn't exist yet / has Service Usage off). After that it is the quota project:
+    # user tokens otherwise bill calls to a client project with the APIs off.
+    creation_headers = {k: v for k, v in headers.items() if k != "x-goog-user-project"}
+    start_operation(f"{crm}/projects", crm, creation_headers,
+                    {"projectId": project_id, "displayName": display_name[:30]})
+    start_operation(f"{su}/projects/{project_id}/services:batchEnable", su, creation_headers,
+                    {"serviceIds": REQUIRED_APIS})
+    start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {})
+    download_service_account_key(project_id, headers, key_path)
+
+
+def service_account_token(key_path: str) -> str:
+    creds = service_account.Credentials.from_service_account_file(
+        key_path,
+        scopes=["https://www.googleapis.com/auth/cloud-platform"]
+    )
+    creds.refresh(Request())
+    return creds.token
+
+
+def gcloud_access_token(email: str) -> str:
+    cmd = ["gcloud", "auth", "print-access-token", f"--account={email}"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        print(f"'{email}' is not logged in to gcloud. Opening the browser to sign in...")
+        subprocess.run(["gcloud", "auth", "login", email], check=True)
+        result = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    return result.stdout.strip()
+
+
+# ----------------- FIREBASE CONSOLE (SELENIUM) -----------------
+def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
+    """Launch a normal Chrome (Google rejects sign-in in Selenium-launched browsers), then attach."""
+    chrome = subprocess.Popen([
+        CHROME_BIN, f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={PROFILE_DIR}",
+        "--no-first-run", "--window-size=1280,900",
+    ])
+    deadline = time.time() + 20
+    while time.time() < deadline:
+        try:
+            socket.create_connection(("127.0.0.1", DEBUG_PORT), timeout=1).close()
+            break
+        except OSError:
+            time.sleep(0.5)
+    options = webdriver.ChromeOptions()
+    options.debugger_address = f"127.0.0.1:{DEBUG_PORT}"
+    return webdriver.Chrome(options=options), chrome
+
+
+def wait_for_sign_in(driver: webdriver.Chrome, url: str):
+    driver.get(url)
+    if "accounts.google.com" not in driver.current_url:
+        return
+    print(f"Sign in to your Google account in the Chrome window (waiting up to {SIGN_IN_TIMEOUT}s)...")
+    deadline = time.time() + SIGN_IN_TIMEOUT
+    while "accounts.google.com" in driver.current_url:
+        if time.time() > deadline:
+            raise TimeoutError("Sign-in was not completed in time")
+        time.sleep(2)
+
+
+def tick_checkboxes(driver: webdriver.Chrome) -> int:
+    ticked = 0
+    boxes = driver.find_elements(By.CSS_SELECTOR, "input[type=checkbox], [role=checkbox]")
+    for box in boxes:
+        checked = box.get_attribute("checked") or box.get_attribute("aria-checked") == "true"
+        if not checked:
+            driver.execute_script("arguments[0].click()", box)
+            ticked += 1
+    return ticked
+
+
+def click_next_button(driver: webdriver.Chrome):
+    for label in BUTTON_LABELS:
+        xpath = (f"//button[normalize-space()='{label}' or .//*[normalize-space()='{label}']]"
+                 f"[not(@disabled)][not(@aria-disabled='true')]")
+        for el in driver.find_elements(By.XPATH, xpath):
+            if el.is_displayed():
+                driver.execute_script("arguments[0].click()", el)
+                return label
+    return None
+
+
+def add_firebase(project_id: str, shots: Path):
+    shots.mkdir(parents=True, exist_ok=True)
+    driver, chrome = start_browser()
+    try:
+        wait_for_sign_in(driver, CONSOLE_URL.format(project_id=project_id))
+        idle = 0
+        for step in range(1, MAX_STEPS + 1):
+            time.sleep(3)
+            driver.save_screenshot(str(shots / f"step_{step:02d}.png"))
+            ticked = tick_checkboxes(driver)
+            clicked = click_next_button(driver)
+            print(f"[{step}] url={driver.current_url[:90]} ticked={ticked} clicked={clicked}")
+            idle = 0 if (ticked or clicked) else idle + 1
+            if idle >= 3:
+                break
+        print(f"Finished at: {driver.current_url}")
+    finally:
+        driver.quit()
+        chrome.terminate()
+
+
+def click_text(driver: webdriver.Chrome, text: str, timeout: int = 15, allow_hidden: bool = False):
+    xpath = f"//*[normalize-space(text())='{text}']"
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        for el in driver.find_elements(By.XPATH, xpath):
+            if el.is_displayed():
+                driver.execute_script("arguments[0].click()", el)
+                return
+        time.sleep(0.5)
+    if allow_hidden:  # e.g. a Save button below the fold of a tall dialog counts as not displayed
+        matches = driver.find_elements(By.XPATH, xpath)
+        if matches:
+            driver.execute_script("arguments[0].scrollIntoView({block: 'center'}); arguments[0].click()", matches[-1])
+            return
+    raise LookupError(f"'{text}' not found on {driver.current_url}")
+
+
+def turn_on_switches(driver: webdriver.Chrome):
+    for switch in driver.find_elements(By.CSS_SELECTOR, "[role=switch]"):
+        if switch.is_displayed() and switch.get_attribute("aria-checked") == "false":
+            driver.execute_script("arguments[0].click()", switch)
+
+
+def pick_support_email(driver: webdriver.Chrome):
+    """Choose the account's email in the Google provider's 'Support email for project' dropdown."""
+    box = driver.find_element(By.CSS_SELECTOR, "fire-support-email-selector mat-select")
+    if "@" in box.text:  # already configured by an earlier run
+        return
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center'})", box)
+    ActionChains(driver).move_to_element(box).click().perform()  # Material selects ignore scripted clicks
+    time.sleep(1.5)
+    options = [o for o in driver.find_elements(By.CSS_SELECTOR, "mat-option") if o.is_displayed()]
+    if not options:
+        raise LookupError("No support email options in the dropdown")
+    driver.execute_script("arguments[0].click()", options[0])
+
+
+def page_text(driver: webdriver.Chrome) -> str:
+    return driver.find_element(By.TAG_NAME, "body").text
+
+
+def try_add_domain(driver: webdriver.Chrome, candidate: str) -> bool:
+    """Type `candidate` into the Add domain dialog and submit. True if the dialog accepted it."""
+    click_text(driver, "Add domain")
+    time.sleep(1)
+    field = next(e for e in driver.find_elements(By.CSS_SELECTOR, "input[type=text]") if e.is_displayed())
+    field.send_keys(candidate, Keys.TAB)  # tab out so the form validates
+    time.sleep(1)
+    button = driver.find_element(By.XPATH, "//button[normalize-space()='Add' or .//*[normalize-space(text())='Add']]")
+    if button.get_attribute("disabled") is None:
+        ActionChains(driver).move_to_element(button).click().perform()
+    time.sleep(3)
+    if any(e.is_displayed() for e in driver.find_elements(By.CSS_SELECTOR, "input[type=text]")):
+        click_text(driver, "Cancel", timeout=3, allow_hidden=True)  # rejected: dialog is still open
+        time.sleep(1)
+        return False
+    return True
+
+
+def add_domains(driver: webdriver.Chrome, base: str, domains: list[str]):
+    """Whitelist each domain. Firebase normally wants a bare hostname, so try the URL forms first, then fall back."""
+    for domain in domains:
+        driver.get(f"{base}/settings")
+        time.sleep(5)
+        click_text(driver, "Authorized domains")
+        time.sleep(2)
+        if domain in page_text(driver):
+            continue
+        for candidate in (f"https://{domain}", domain, f"{domain}/"):
+            if try_add_domain(driver, candidate):
+                print(f"Authorized domain accepted as: {candidate}")
+                break
+        else:
+            raise RuntimeError(f"Firebase rejected every form of '{domain}'")
+        driver.save_screenshot(str(SHOTS_DIR / f"auth_domain_{domain}.png"))
+        driver.refresh()
+        time.sleep(5)
+        click_text(driver, "Authorized domains")
+        time.sleep(2)
+        if domain not in page_text(driver):
+            raise RuntimeError(f"'{domain}' is not in the saved domain list")
+
+
+def enable_auth(project_id: str, domains: list[str]):
+    """Turn on Anonymous and Google sign-in and whitelist domains, via the console (no billing needed)."""
+    SHOTS_DIR.mkdir(exist_ok=True)
+    base = AUTH_BASE.format(project_id=project_id)
+    driver, chrome = start_browser()
+    try:
+        driver.get(f"{base}/providers")
+        time.sleep(6)
+        try:
+            click_text(driver, "Get started", timeout=3)  # only on a project without Auth yet
+            time.sleep(6)
+        except LookupError:
+            pass
+        for provider in ("Anonymous", "Google"):
+            try:
+                click_text(driver, provider, timeout=3)
+            except LookupError:  # once a provider is enabled, the rest sit behind this button
+                click_text(driver, "Add new provider")
+                time.sleep(2)
+                click_text(driver, provider)
+            time.sleep(2)
+            turn_on_switches(driver)
+            time.sleep(2)  # the Google form reveals its extra fields after Enable is on
+            if provider == "Google":
+                pick_support_email(driver)
+            driver.save_screenshot(str(SHOTS_DIR / f"auth_{provider.lower()}_form.png"))
+            click_text(driver, "Save", timeout=5, allow_hidden=True)
+            time.sleep(3)
+            driver.save_screenshot(str(SHOTS_DIR / f"auth_{provider.lower()}_saved.png"))
+        add_domains(driver, base, domains)
+    finally:
+        driver.quit()
+        chrome.terminate()
+
+
+# ----------------- PROVISIONING -----------------
+def provision(customer_name: str, target_project_id: str, target_key_path: str, extra_domain_input: str,
+              db_location: str, create_project: bool, access_token: str = None,
+              auth_via_console: bool = False):
+    customer_slug = slugify(customer_name)
+    reporter = AuditReporter(MASTER_RTDB_URL, MASTER_KEY_PATH, customer_slug)
+
+    default_host = extract_hostname(DEFAULT_AUTHORIZED_URL)
+    extra_host = extract_hostname(extra_domain_input)
+
+    # ----------------------------------------------------
+    # STEP 1: AUTHENTICATE WITH TARGET PROJECT
+    # ----------------------------------------------------
+    step = "01_authenticate_target"
+    reporter.log_step(step, "RUNNING", {"project_id": target_project_id})
+    print(f"\n[1/4] Authenticating with target project '{target_project_id}'...")
+
+    try:
+        target_token = access_token or service_account_token(target_key_path)
+        target_headers = {
+            "Authorization": f"Bearer {target_token}",
+            "Content-Type": "application/json",
+            "x-goog-user-project": target_project_id
+        }
+        reporter.log_step(step, "SUCCESS")
+        print("✔ Target project authenticated.")
+    except Exception as e:
+        reporter.log_step(step, "FAILED", {"error": str(e)})
+        raise
+
+    key_out = None
+    if create_project:
+        step = "01b_create_project"
+        reporter.log_step(step, "RUNNING", {"project_id": target_project_id})
+        print(f"Creating project '{target_project_id}' and enabling Firebase & APIs...")
+        try:
+            key_out = f"{target_project_id}-service-account.json"
+            create_firebase_project(target_project_id, customer_name, target_headers, key_out)
+            reporter.log_step(step, "SUCCESS", {"key_file": key_out})
+            print(f"✔ Project ready. Service account key saved to: {key_out}")
+        except Exception as e:
+            reporter.log_step(step, "FAILED", {"error": str(e)})
+            raise
+
+    authorized_domains = [h for h in (default_host, extra_host) if h]  # replaced by the real list in step 2
+    if not auth_via_console:  # the Identity Platform API needs billing; the console doesn't
+        # ----------------------------------------------------
+        # STEP 2: CONFIGURE AUTH DOMAINS & ANONYMOUS SIGN-IN
+        # ----------------------------------------------------
+        step = "02_auth_config_and_domains"
+        reporter.log_step(step, "RUNNING")
+        print("[2/4] Configuring Anonymous Auth & Authorized Domains...")
+
+        try:
+            get_config_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/config"
+            get_res = requests.get(get_config_url, headers=target_headers)
+            if get_res.status_code == 404:  # Identity Platform isn't initialized on a fresh project
+                init_url = f"https://identitytoolkit.googleapis.com/v2/projects/{target_project_id}/identityPlatform:initializeAuth"
+                check(requests.post(init_url, headers=target_headers, json={}, timeout=30))
+                get_res = requests.get(get_config_url, headers=target_headers)
+
+            authorized_domains = ["localhost", "127.0.0.1"]
+            if get_res.status_code == 200:
+                existing_domains = get_res.json().get("authorizedDomains", [])
+                if existing_domains:
+                    authorized_domains = existing_domains
+
+            for host in [default_host, extra_host]:
+                if host and host not in authorized_domains:
+                    authorized_domains.append(host)
+
+            patch_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/config?updateMask=signIn.anonymous.enabled,authorizedDomains"
+            patch_body = {
+                "signIn": {"anonymous": {"enabled": True}},
+                "authorizedDomains": authorized_domains
+            }
+
+            patch_res = requests.patch(patch_url, headers=target_headers, json=patch_body)
+            if not patch_res.ok:
+                raise Exception(f"HTTP {patch_res.status_code}: {patch_res.text}")
+
+            reporter.log_step(step, "SUCCESS", {"authorized_domains": authorized_domains})
+            print(f"✔ Anonymous sign-in enabled & domains whitelisted: {', '.join(authorized_domains)}")
+        except Exception as e:
+            reporter.log_step(step, "FAILED", {"error": str(e)})
+            raise
+
+        # ----------------------------------------------------
+        # STEP 3: CONFIGURE GOOGLE SIGN-IN PROVIDER
+        # ----------------------------------------------------
+        step = "03_enable_google_provider"
+        reporter.log_step(step, "RUNNING")
+        print("[3/4] Enabling Google Identity Provider...")
+
+        try:
+            idp_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs/google.com"
+            check_idp = requests.get(idp_url, headers=target_headers)
+
+            idp_payload = {
+                "name": f"projects/{target_project_id}/defaultSupportedIdpConfigs/google.com",
+                "enabled": True
+            }
+
+            if check_idp.status_code == 404:
+                create_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs?idpId=google.com"
+                idp_res = requests.post(create_url, headers=target_headers, json=idp_payload)
+            else:
+                idp_res = requests.patch(f"{idp_url}?updateMask=enabled", headers=target_headers, json=idp_payload)
+
+            if not idp_res.ok:
+                raise Exception(f"HTTP {idp_res.status_code}: {idp_res.text}")
+
+            reporter.log_step(step, "SUCCESS")
+            print("✔ Google Sign-in enabled.")
+        except Exception as e:
+            reporter.log_step(step, "FAILED", {"error": str(e)})
+            raise
+
+    if auth_via_console:
+        step = "02_auth_via_console"
+        reporter.log_step(step, "RUNNING")
+        print("[2-3/4] Enabling Anonymous & Google sign-in and domains via the Firebase console...")
+        try:
+            enable_auth(target_project_id, [h for h in (default_host, extra_host) if h])
+            reporter.log_step(step, "SUCCESS")
+            print("✔ Auth configured in the console.")
+        except Exception as e:
+            reporter.log_step(step, "FAILED", {"error": str(e)})
+            raise
+
+    # ----------------------------------------------------
+    # STEP 4: PROVISION REALTIME DATABASE
+    # ----------------------------------------------------
+    step = "04_create_realtime_database"
+    reporter.log_step(step, "RUNNING", {"location": db_location})
+    print(f"[4/4] Creating Realtime Database instance in {db_location}...")
+
+    try:
+        rtdb_url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{target_project_id}/locations/{db_location}/instances?databaseId={target_project_id}-default-rtdb"
+        rtdb_res = requests.post(rtdb_url, headers=target_headers, json={"type": "DEFAULT_DATABASE"})
+
+        db_url = ""
+        if rtdb_res.status_code == 200:
+            db_url = rtdb_res.json().get("databaseUrl", "")
+            print(f"✔ Realtime Database created: {db_url}")
+        elif rtdb_res.status_code == 409 or "Only one default database" in rtdb_res.text:
+            db_url = f"https://{target_project_id}-default-rtdb.firebaseio.com"
+            print(f"ℹ Realtime Database already exists for: {target_project_id}")
+        else:
+            raise Exception(f"HTTP {rtdb_res.status_code}: {rtdb_res.text}")
+
+        reporter.log_step(step, "SUCCESS", {"database_url": db_url})
+    except Exception as e:
+        reporter.log_step(step, "FAILED", {"error": str(e)})
+        raise
+
+    print(f"\nAll operations completed and reported successfully for: '{customer_name}'.")
+    return {"project_id": target_project_id, "key_file": key_out, "database_url": db_url,
+            "authorized_domains": authorized_domains}
+
+
+def setup_account(gmail: str, project_id: str = "quickrestowebproject",
+                  name: str = "QuickRestoWebProject", region: str = "us-central1") -> dict:
+    """Create and configure the project for `gmail`. Returns project_id, key_file, database_url."""
+    if not EMAIL_RE.match(gmail):
+        raise ValueError(f"not a Gmail address: {gmail!r}")
+    return provision(name, project_id.lower(), "", "", region, True, access_token=gcloud_access_token(gmail),
+                     auth_via_console=True)
+
+
+def run_interactive():
+    print("==================================================")
+    print("  Firebase Automated Provisioner & Step Auditor   ")
+    print("==================================================\n")
+
+    customer_name = input("Enter Customer Name: ").strip()
+    target_project_id = input("Enter Target Customer Firebase Project ID: ").strip().lower()
+    target_key_path = input("Enter path to Target Service Account JSON key: ").strip()
+    extra_domain_input = input("Enter any additional domain/URL (optional, press Enter to skip): ").strip()
+    db_location = input("Enter Realtime DB location [us-central1]: ").strip() or "us-central1"
+    create_project = input("Create this project if it doesn't exist? [y/N]: ").strip().lower() == "y"
+    provision(customer_name, target_project_id, target_key_path, extra_domain_input, db_location, create_project)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    commands = p.add_subparsers(dest="command", required=True)
+
+    setup = commands.add_parser("setup", help="Create and configure a project for a Gmail account")
+    setup.add_argument("gmail", help="Gmail address that will own the project")
+    setup.add_argument("--project-id", default="quickrestowebproject")
+    setup.add_argument("--name", default="QuickRestoWebProject", help="Project display name")
+    setup.add_argument("--region", default="us-central1", help="Realtime Database location")
+
+    consent = commands.add_parser("consent", help="Add Firebase to an existing Cloud project via the console")
+    consent.add_argument("project_id")
+    consent.add_argument("--shots", default="selenium_shots", help="Directory for step screenshots")
+
+    commands.add_parser("interactive", help="Prompted mode for an existing project")
+
+    a = p.parse_args()
+    if a.command == "setup":
+        print(setup_account(a.gmail, a.project_id, a.name, a.region))
+    elif a.command == "consent":
+        add_firebase(a.project_id.lower(), Path(a.shots))
+    else:
+        run_interactive()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as err:
+        print(f"\n[Terminated on Error]: {err}")
