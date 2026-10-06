@@ -282,7 +282,7 @@ def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
     """Launch a normal Chrome (Google rejects sign-in in Selenium-launched browsers), then attach."""
     chrome = subprocess.Popen([
         CHROME_BIN, f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={PROFILE_DIR}",
-        "--no-first-run", "--window-size=1280,900",
+        "--no-first-run", "--start-fullscreen",
     ])
     deadline = time.time() + 20
     while time.time() < deadline:
@@ -293,7 +293,9 @@ def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
             time.sleep(0.5)
     options = webdriver.ChromeOptions()
     options.debugger_address = f"127.0.0.1:{DEBUG_PORT}"
-    return webdriver.Chrome(options=options), chrome
+    driver = webdriver.Chrome(options=options)
+    driver.fullscreen_window()  # covers a window that was already open and ignored --start-fullscreen
+    return driver, chrome
 
 
 def wait_for_sign_in(driver: webdriver.Chrome, url: str):
@@ -351,6 +353,16 @@ def add_firebase(project_id: str, shots: Path):
         chrome.terminate()
 
 
+def mouse_click(driver: webdriver.Chrome, element, label: str):
+    """Real mouse click on `element`, logging its position and saving a screenshot first for debugging."""
+    driver.execute_script("arguments[0].scrollIntoView({block: 'center'})", element)
+    rect = driver.execute_script("return arguments[0].getBoundingClientRect().toJSON()", element)
+    print(f"[click] {label}: rect={rect} viewport={driver.execute_script('return [innerWidth, innerHeight]')}")
+    SHOTS_DIR.mkdir(exist_ok=True)
+    driver.save_screenshot(str(SHOTS_DIR / f"click_{label.replace(' ', '_')}.png"))
+    ActionChains(driver).move_to_element(element).click().perform()
+
+
 def click_text(driver: webdriver.Chrome, text: str, timeout: int = 15, allow_hidden: bool = False):
     xpath = f"//*[normalize-space(text())='{text}']"
     deadline = time.time() + timeout
@@ -379,8 +391,7 @@ def pick_support_email(driver: webdriver.Chrome):
     box = driver.find_element(By.CSS_SELECTOR, "fire-support-email-selector mat-select")
     if "@" in box.text:  # already configured by an earlier run
         return
-    driver.execute_script("arguments[0].scrollIntoView({block: 'center'})", box)
-    ActionChains(driver).move_to_element(box).click().perform()  # Material selects ignore scripted clicks
+    mouse_click(driver, box, "support_email_dropdown")  # Material selects ignore scripted clicks
     time.sleep(1.5)
     options = [o for o in driver.find_elements(By.CSS_SELECTOR, "mat-option") if o.is_displayed()]
     if not options:
@@ -401,7 +412,7 @@ def try_add_domain(driver: webdriver.Chrome, candidate: str) -> bool:
     time.sleep(1)
     button = driver.find_element(By.XPATH, "//button[normalize-space()='Add' or .//*[normalize-space(text())='Add']]")
     if button.get_attribute("disabled") is None:
-        ActionChains(driver).move_to_element(button).click().perform()
+        mouse_click(driver, button, f"add_domain_{candidate}")
     time.sleep(3)
     if any(e.is_displayed() for e in driver.find_elements(By.CSS_SELECTOR, "input[type=text]")):
         click_text(driver, "Cancel", timeout=3, allow_hidden=True)  # rejected: dialog is still open
@@ -683,3 +694,4 @@ if __name__ == "__main__":
         main()
     except Exception as err:
         print(f"\n[Terminated on Error]: {err}")
+        sys.exit(1)
