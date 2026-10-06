@@ -26,6 +26,7 @@ import base64
 import importlib.util
 import os
 import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -38,6 +39,7 @@ from urllib.parse import urlparse
 # ----------------- DEPENDENCIES -----------------
 REQUIRED_PACKAGES = {"google-auth": "google.auth", "requests": "requests", "selenium": "selenium"}
 VENV_DIR = Path(__file__).parent / ".venv"
+VENV_PYTHON = VENV_DIR / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
 
 
 def is_installed(module: str) -> bool:
@@ -59,7 +61,7 @@ def ensure_dependencies():
     if not VENV_DIR.exists():
         print(f"Creating {VENV_DIR.name}...")
         venv.create(VENV_DIR, with_pip=True)
-    python = str(VENV_DIR / "bin" / "python")
+    python = str(VENV_PYTHON)
     print(f"Installing missing dependencies: {', '.join(missing)}...")
     subprocess.check_call([python, "-m", "pip", "install", "-q", *missing])
     os.execv(python, [python, *sys.argv])
@@ -102,7 +104,18 @@ MASTER_KEY_PATH = "path/to/master-service-account.json"
 MASTER_RTDB_URL = "https://your-master-firebase-project-default-rtdb.firebaseio.com"
 
 # Browser (console) steps
-CHROME_BIN = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+def find_chrome() -> str:
+    """Google Chrome's executable on macOS or Windows, from its standard install locations."""
+    candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Google/Chrome/Application/chrome.exe",
+    ]
+    for path in candidates:
+        if Path(path).exists():
+            return str(path)
+    raise FileNotFoundError("Google Chrome not found. Install it, or add its path to find_chrome().")
 DEBUG_PORT = 9222
 PROFILE_DIR = Path(__file__).parent / ".chrome-profile"
 SHOTS_DIR = Path(__file__).parent / "selenium_shots"
@@ -268,11 +281,14 @@ def service_account_token(key_path: str) -> str:
 
 
 def gcloud_access_token(email: str) -> str:
-    cmd = ["gcloud", "auth", "print-access-token", f"--account={email}"]
+    gcloud = shutil.which("gcloud")  # resolves gcloud.cmd on Windows
+    if gcloud is None:
+        raise FileNotFoundError("gcloud not found. Install the Google Cloud CLI and reopen the terminal.")
+    cmd = [gcloud, "auth", "print-access-token", f"--account={email}"]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
         print(f"'{email}' is not logged in to gcloud. Opening the browser to sign in...")
-        subprocess.run(["gcloud", "auth", "login", email], check=True)
+        subprocess.run([gcloud, "auth", "login", email], check=True)
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return result.stdout.strip()
 
@@ -281,7 +297,7 @@ def gcloud_access_token(email: str) -> str:
 def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
     """Launch a normal Chrome (Google rejects sign-in in Selenium-launched browsers), then attach."""
     chrome = subprocess.Popen([
-        CHROME_BIN, f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={PROFILE_DIR}",
+        find_chrome(), f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={PROFILE_DIR}",
         "--no-first-run", "--start-fullscreen",
     ])
     deadline = time.time() + 20
