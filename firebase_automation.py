@@ -197,8 +197,15 @@ def extract_hostname(url_or_domain: str) -> str:
 
 
 # ----------------- GOOGLE APIs -----------------
+class ToSNotAcceptedError(Exception):
+    """A fresh Google account/project needs the Cloud terms of service accepted once through
+    a browser; the API refuses to do it. We handle this by driving the console (see add_firebase)."""
+
+
 def check(res: requests.Response) -> requests.Response:
     if not res.ok:
+        if res.status_code == 400 and "UREQ_TOS_NOT_ACCEPTED" in res.text:
+            raise ToSNotAcceptedError(res.text)
         raise Exception(f"HTTP {res.status_code}: {res.text}")
     return res
 
@@ -541,7 +548,13 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         print(f"Creating project '{target_project_id}' and enabling Firebase & APIs...")
         try:
             key_out = f"{target_project_id}-service-account.json"
-            create_firebase_project(target_project_id, customer_name, target_headers, key_out)
+            try:
+                create_firebase_project(target_project_id, customer_name, target_headers, key_out)
+            except ToSNotAcceptedError:
+                print("Cloud terms of service not yet accepted for this account; "
+                      "accepting them in a browser window (one-time)...")
+                add_firebase(target_project_id, SHOTS_DIR)
+                create_firebase_project(target_project_id, customer_name, target_headers, key_out)
             reporter.log_step(step, "SUCCESS", {"key_file": key_out})
             print(f"✔ Project ready. Service account key saved to: {key_out}")
         except Exception as e:
