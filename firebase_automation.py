@@ -31,6 +31,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 import venv
 from datetime import datetime, timezone
 from pathlib import Path
@@ -62,6 +63,13 @@ def ensure_dependencies():
         print(f"Creating {VENV_DIR.name}...")
         venv.create(VENV_DIR, with_pip=True)
     python = str(VENV_PYTHON)
+    if subprocess.run([python, "-m", "pip", "--version"], capture_output=True).returncode != 0:
+        # with_pip=True can silently fail to bootstrap pip (seen on Windows); rebuild the venv once.
+        print(f"{VENV_DIR.name} has no pip, rebuilding it...")
+        shutil.rmtree(VENV_DIR)
+        venv.create(VENV_DIR, with_pip=True)
+        if subprocess.run([python, "-m", "pip", "--version"], capture_output=True).returncode != 0:
+            subprocess.check_call([python, "-m", "ensurepip", "--upgrade"])
     print(f"Installing missing dependencies: {', '.join(missing)}...")
     subprocess.check_call([python, "-m", "pip", "install", "-q", *missing])
     os.execv(python, [python, *sys.argv])
@@ -657,11 +665,20 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
             "authorized_domains": authorized_domains}
 
 
-def setup_account(gmail: str, project_id: str = "quickrestowebproject",
+def generate_project_id(base: str = "quickrestoweb") -> str:
+    """A fresh, globally-unique Cloud project id (ids are unique across ALL Google accounts,
+    so a fixed default collides the moment it's used once)."""
+    return f"{base}-{uuid.uuid4().hex[:8]}"
+
+
+def setup_account(gmail: str, project_id: str | None = None,
                   name: str = "QuickRestoWebProject", region: str = "us-central1") -> dict:
     """Create and configure the project for `gmail`. Returns project_id, key_file, database_url."""
     if not EMAIL_RE.match(gmail):
         raise ValueError(f"not a Gmail address: {gmail!r}")
+    if project_id is None:
+        project_id = generate_project_id()
+        print(f"No --project-id given, using a fresh one: {project_id}")
     return provision(name, project_id.lower(), "", "", region, True, access_token=gcloud_access_token(gmail),
                      auth_via_console=True)
 
@@ -686,7 +703,8 @@ def main():
 
     setup = commands.add_parser("setup", help="Create and configure a project for a Gmail account")
     setup.add_argument("gmail", help="Gmail address that will own the project")
-    setup.add_argument("--project-id", default="quickrestowebproject")
+    setup.add_argument("--project-id", default=None,
+                        help="Defaults to a freshly generated unique id (project ids are global).")
     setup.add_argument("--name", default="QuickRestoWebProject", help="Project display name")
     setup.add_argument("--region", default="us-central1", help="Realtime Database location")
 
