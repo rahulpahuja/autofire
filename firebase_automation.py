@@ -213,20 +213,29 @@ def require_master():
             question, _, _ = SETTINGS[name]
             os.environ[name] = ask(question, setting(name)).strip("\"'")  # Windows "Copy as path" adds quotes
         problems = master_problems()
-    save_env()
+    save_env(skip=() if confirm_save_master() else MASTER_SETTINGS)
 
 
-def save_env():
+def confirm_save_master() -> bool:
+    while True:
+        answer = input(f"Save MASTER_RTDB_URL and MASTER_KEY_PATH to {ENV_FILE}? [y/n]: ").strip().lower()
+        if answer in ("y", "n"):
+            return answer == "y"
+        print("Type y or n.")
+
+
+def save_env(skip: tuple = ()):
     fd = os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.writelines(f"{name}={os.environ.get(name, '')}\n" for name in SETTINGS)
+        f.writelines(f"{name}={os.environ.get(name, '')}\n" for name in SETTINGS if name not in skip)
 
 
 def configure(reconfigure: bool = False):
     """Ask for every setting not answered yet (all of them with `reconfigure`) and save to ENV_FILE."""
     load_env_file()
     pending = [n for n, (_, _, required) in SETTINGS.items()
-               if reconfigure or n not in os.environ or (required and not os.environ[n].strip())]
+               if reconfigure or (n not in MASTER_SETTINGS  # require_master() asks for these
+                                  and (n not in os.environ or (required and not os.environ[n].strip())))]
     if not pending:
         return
     if not sys.stdin.isatty():
@@ -237,7 +246,7 @@ def configure(reconfigure: bool = False):
         print(f"\n{name}\n{HELP[name]}")
         answer = ask(question, os.environ.get(name) or default, required)
         os.environ[name] = "" if answer == "-" and not required else answer
-    save_env()
+    save_env(skip=MASTER_SETTINGS if reconfigure and not confirm_save_master() else ())
 
 
 # Browser (console) steps
