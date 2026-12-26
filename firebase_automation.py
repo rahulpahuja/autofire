@@ -456,7 +456,15 @@ def download_service_account_key(project_id: str, headers: dict, key_path: str):
     if res.status_code != 409:
         check(res)
     grant_roles(project_id, email, headers)
-    res = check(send(requests.post, f"{iam}/{email}/keys", headers=headers, json={}))
+    for delay in (2, 4, 8, 16, 32, 60):  # IAM is eventually consistent: a new account can 404 for a while
+        res = send(requests.post, f"{iam}/{email}/keys", headers=headers, json={})
+        if res.status_code != 404:
+            break
+        print(f"Service account not visible yet, retrying in {delay}s...")
+        time.sleep(delay)
+    else:
+        res = send(requests.post, f"{iam}/{email}/keys", headers=headers, json={})
+    check(res)
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(base64.b64decode(res.json()["privateKeyData"]))
