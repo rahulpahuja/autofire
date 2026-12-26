@@ -175,15 +175,23 @@ Two different Google accounts are used:
 """
 
 
+TYPED = set()  # master settings entered during this run; nothing may replace them
+
+
 def load_env_file():
-    """Read KEY=VALUE lines from ENV_FILE. Real environment variables take precedence."""
+    """Read KEY=VALUE lines from ENV_FILE. Real environment variables take precedence, except for the master
+    settings: what you saved here beats a stale variable left on the machine."""
     if not ENV_FILE.exists():
         return
     for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
         line = line.strip()
         if line and not line.startswith("#") and "=" in line:
             key, value = line.split("=", 1)
-            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+            key, value = key.strip(), value.strip().strip("\"'")
+            if key in MASTER_SETTINGS and value and key not in TYPED:
+                os.environ[key] = value
+            else:
+                os.environ.setdefault(key, value)
 
 
 def setting(name: str) -> str:
@@ -225,11 +233,18 @@ def require_master():
     save_env(skip=() if confirm_save_master() else MASTER_SETTINGS)
 
 
+def set_master(name: str, value: str):
+    value = value.strip().strip("\"'")  # Windows "Copy as path" adds quotes
+    if name == "MASTER_KEY_PATH" and value:
+        value = os.path.abspath(os.path.expanduser(value))  # don't depend on the folder the next run starts in
+    os.environ[name] = value
+    TYPED.add(name)
+
+
 def prompt_master(show_current: bool = True):
     for name in MASTER_SETTINGS:
         question, _, _ = SETTINGS[name]
-        answer = ask(question, setting(name) if show_current else "")
-        os.environ[name] = answer.strip("\"'")  # Windows "Copy as path" adds quotes
+        set_master(name, ask(question, setting(name) if show_current else ""))
 
 
 def offer_new_master():
@@ -281,7 +296,10 @@ def configure(reconfigure: bool = False):
         question, default, required = SETTINGS[name]
         print(f"\n{name}\n{HELP[name]}")
         answer = ask(question, os.environ.get(name) or default, required)
-        os.environ[name] = "" if answer == "-" and not required else answer
+        if name in MASTER_SETTINGS:
+            set_master(name, answer)
+        else:
+            os.environ[name] = "" if answer == "-" and not required else answer
     save_env(skip=MASTER_SETTINGS if reconfigure and not confirm_save_master() else ())
 
 
@@ -319,6 +337,7 @@ class AuditReporter:
         self.master_db_url = master_db_url.rstrip("/")
         self.customer_slug = customer_slug
         require_master()
+        print(f"Step log: {self.master_db_url}\n  using ADMIN key: {master_key_path}")
 
         creds = service_account.Credentials.from_service_account_file(
             master_key_path,
