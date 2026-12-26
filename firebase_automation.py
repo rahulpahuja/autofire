@@ -504,9 +504,13 @@ def grant_roles(project_id: str, email: str, headers: dict):
     check(res)
 
 
-def download_service_account_key(project_id: str, headers: dict, key_path: str):
-    if os.path.exists(key_path):  # don't mint a new key on every re-run
-        return
+def download_service_account_key(project_id: str, headers: dict, key_path: str) -> str:
+    """Save a key for the project's service account and return where it ended up."""
+    # Used when Windows refuses the chosen folder (OneDrive sync, Controlled Folder Access).
+    fallback = Path.home() / ".firebase-automation" / "keys" / Path(key_path).name
+    for existing in (key_path, str(fallback)):
+        if os.path.exists(existing):  # don't mint a new key on every re-run
+            return existing
     iam = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts"
     account_id = setting("SERVICE_ACCOUNT_ID")
     email = f"{account_id}@{project_id}.iam.gserviceaccount.com"
@@ -526,12 +530,24 @@ def download_service_account_key(project_id: str, headers: dict, key_path: str):
     else:
         res = send(requests.post, f"{iam}/{email}/keys", headers=headers, json={})
     check(res)
-    fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    key = base64.b64decode(res.json()["privateKeyData"])
+    try:
+        write_private_file(key_path, key)
+        return key_path
+    except PermissionError as err:
+        fallback.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        write_private_file(str(fallback), key)
+        print(f"Windows refused to write {key_path} ({err.strerror}).\nKey saved here instead: {fallback}")
+        return str(fallback)
+
+
+def write_private_file(path: str, data: bytes):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
-        f.write(base64.b64decode(res.json()["privateKeyData"]))
+        f.write(data)
 
 
-def create_firebase_project(project_id: str, display_name: str, headers: dict, key_path: str):
+def create_firebase_project(project_id: str, display_name: str, headers: dict, key_path: str) -> str:
     crm = "https://cloudresourcemanager.googleapis.com/v3"
     fb = "https://firebase.googleapis.com/v1beta1"
     su = "https://serviceusage.googleapis.com/v1"
@@ -544,7 +560,7 @@ def create_firebase_project(project_id: str, display_name: str, headers: dict, k
     start_operation(f"{su}/projects/{project_id}/services:batchEnable", su, creation_headers,
                     {"serviceIds": REQUIRED_APIS})
     start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {})
-    download_service_account_key(project_id, headers, key_path)
+    return download_service_account_key(project_id, headers, key_path)
 
 
 def service_account_token(key_path: str) -> str:
@@ -859,12 +875,12 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
             key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             key_out = str(key_dir / f"{target_project_id}-service-account.json")
             try:
-                create_firebase_project(target_project_id, customer_name, target_headers, key_out)
+                key_out = create_firebase_project(target_project_id, customer_name, target_headers, key_out)
             except ToSNotAcceptedError:
                 print("Cloud terms of service not yet accepted for this account; "
                       "accepting them in a browser window (one-time)...")
                 add_firebase(target_project_id, SHOTS_DIR)
-                create_firebase_project(target_project_id, customer_name, target_headers, key_out)
+                key_out = create_firebase_project(target_project_id, customer_name, target_headers, key_out)
             reporter.log_step(step, "SUCCESS", {"key_file": key_out})
             print(f"✔ Project ready. Service account key saved to: {key_out}")
         except Exception as e:
