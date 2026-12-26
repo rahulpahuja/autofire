@@ -1,5 +1,7 @@
 # Automated Firebase Provisioning Guide
 
+> Settings and usage have changed: follow [SETUP_GUIDE.md](SETUP_GUIDE.md). Names, URLs and file locations below that differ from it are outdated.
+
 Give the tool a Gmail address and it creates and configures a Firebase project owned by that account: project, Firebase, APIs, a service-account key, Anonymous + Google sign-in, the authorized domain `confiweb.netlify.app`, and a Realtime Database. Everything runs on the free Spark plan; no billing account is needed.
 
 ---

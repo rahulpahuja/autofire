@@ -1,10 +1,13 @@
 """Firebase project automation, in one file.
 
-Commands:
-    python3 firebase_automation.py setup you@gmail.com [--project-id quickrestowebproject]
-                                                       [--name QuickRestoWebProject] [--region us-central1]
-        Create and configure a Firebase project owned by a Gmail account: project, Firebase, APIs,
-        service-account key, Anonymous + Google sign-in, authorized domain, Realtime Database.
+Commands (no command = setup):
+    python3 firebase_automation.py configure
+        Ask for your own settings (configurator URL, repo, master database, ...) and save them to .env.
+
+    python3 firebase_automation.py setup [gmail] [--project-id ID] [--name NAME] [--region REGION] [--domain URL]
+        Create and configure a Firebase project for a customer: project, Firebase, APIs, service-account
+        key, Anonymous + Google sign-in, authorized domains, Realtime Database, web app config.
+        Anything not passed as a flag is asked for.
 
     python3 firebase_automation.py consent PROJECT_ID [--shots DIR]
         Add Firebase to an existing Google Cloud project through the console, accepting the terms
@@ -14,16 +17,21 @@ Commands:
         Prompted mode for an existing project, using a service-account key (auth via the API,
         which needs billing on the project).
 
-As a library:
+Settings come from environment variables, then .env (see .env.example), then prompts.
+
+As a library (uses the same settings):
     from firebase_automation import setup_account
-    setup_account("you@gmail.com")
+    setup_account("customer@gmail.com", name="Customer Name")
 
 First run creates a local .venv and installs its own dependencies. Sign-in happens once through
 gcloud and once in the Chrome window the console steps open; both sessions are remembered.
 """
+from __future__ import annotations
+
 import argparse
 import base64
 import importlib.util
+import json
 import os
 import re
 import shutil
@@ -86,9 +94,6 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 # ----------------- MASTER CONFIGURATION -----------------
-# Dedicated URL to whitelist in every target customer project
-DEFAULT_AUTHORIZED_URL = "https://confiweb.netlify.app"
-
 # APIs enabled on a newly created project
 REQUIRED_APIS = [
     "firebase.googleapis.com",
@@ -98,23 +103,103 @@ REQUIRED_APIS = [
     "cloudresourcemanager.googleapis.com",
 ]
 
-# Service account created in the new project; its key is downloaded to disk
-SERVICE_ACCOUNT_ID = "firebase-automation"
+# Roles for the service account created in each new project
 SERVICE_ACCOUNT_ROLES = [
     "roles/firebaseauth.admin",
     "roles/firebasedatabase.admin",
     "roles/serviceusage.serviceUsageConsumer",
 ]
 
-# Your team's central master Firebase project to record step reports
-MASTER_PROJECT_ID = "your-master-firebase-project"
-MASTER_KEY_PATH = "path/to/master-service-account.json"
-MASTER_RTDB_URL = "https://your-master-firebase-project-default-rtdb.firebaseio.com"
+# ----------------- SETTINGS (yours, never written into this file) -----------------
+BASE_DIR = Path(__file__).parent
+ENV_FILE = Path(os.environ.get("FIREBASE_AUTOMATION_ENV") or BASE_DIR / ".env")
+# name: (question, suggested default, required)
+SETTINGS = {
+    "CONFIGURATOR_URL": ("URL of your configurator (whitelisted in every customer project)", "", True),
+    "REPO_DIR": ("Local folder of your configurator git repo, for customer web configs (blank = none)", "", False),
+    "CONFIG_OUTPUT_PATH": ("Web config path inside the repo ({project_id} and {customer} are replaced)",
+                           "firebase-configs/{project_id}.json", True),
+    "MASTER_RTDB_URL": ("URL of your master Realtime Database for step reports (blank = no reports)", "", False),
+    "MASTER_KEY_PATH": ("Path to your master service-account key JSON (blank = no reports)", "", False),
+    "RTDB_LOCATION": ("Default Realtime Database region", "us-central1", True),
+    "PROJECT_ID_PREFIX": ("Prefix for generated customer project ids", "customer", True),
+    "SERVICE_ACCOUNT_ID": ("Name of the service account created in each project", "firebase-automation", True),
+    "KEY_OUTPUT_DIR": ("Folder for customer service-account keys (keep it out of git)", str(BASE_DIR / "keys"), True),
+    "CHROME_PATH": ("Google Chrome executable (blank = auto-detect)", "", False),
+    "DEBUG_PORT": ("Chrome remote debugging port", "9222", True),
+}
+
+
+# What each setting is, shown above its question
+HELP = {
+    "CONFIGURATOR_URL": "The web address where YOUR configurator instance is deployed. Each customer project "
+                        "allows sign-in from it.\nExample: https://my-configurator.example.com",
+    "REPO_DIR": "The folder on this computer holding YOUR cloned configurator code (not the GitHub URL).\n"
+                "Example: ~/code/configurator",
+    "CONFIG_OUTPUT_PATH": "Where inside that folder each customer's Firebase web config is saved. "
+                          "Your configurator must read it from there.",
+    "MASTER_RTDB_URL": "YOUR own database that tracks customer onboarding steps (not a customer's).\n"
+                       "Firebase console > your project > Realtime Database > the URL above the data.",
+    "MASTER_KEY_PATH": "The private key file that lets this script write to that database.\n"
+                       "Firebase console > your project > Project settings > Service accounts > Generate new private key.",
+    "RTDB_LOCATION": "Where new customer databases are hosted: us-central1, europe-west1 or asia-southeast1.",
+    "PROJECT_ID_PREFIX": "Start of auto-generated customer project ids, e.g. 'acme' gives acme-1a2b3c4d. "
+                         "Lowercase letters, digits, hyphens; up to 21 characters.",
+    "SERVICE_ACCOUNT_ID": "Name of the robot account created inside each customer project. The default is fine.",
+    "KEY_OUTPUT_DIR": "Where customer private keys are saved on this computer. Not inside your repo.",
+    "CHROME_PATH": "Only needed if Google Chrome is installed somewhere unusual.",
+    "DEBUG_PORT": "Local port used to control Chrome. Keep the default unless it is already in use.",
+}
+
+
+def load_env_file():
+    """Read KEY=VALUE lines from ENV_FILE. Real environment variables take precedence."""
+    if not ENV_FILE.exists():
+        return
+    for line in ENV_FILE.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            os.environ.setdefault(key.strip(), value.strip().strip("\"'"))
+
+
+def setting(name: str) -> str:
+    return os.environ.get(name, "").strip() or SETTINGS[name][1]
+
+
+def ask(question: str, default: str = "", required: bool = True) -> str:
+    while True:
+        answer = input(f"{question}{f' [{default}]' if default else ''}: ").strip() or default
+        if answer or not required:
+            return answer
+        print("A value is required.")
+
+
+def configure(reconfigure: bool = False):
+    """Ask for every setting not answered yet (all of them with `reconfigure`) and save to ENV_FILE."""
+    load_env_file()
+    pending = [n for n, (_, _, required) in SETTINGS.items()
+               if reconfigure or n not in os.environ or (required and not os.environ[n].strip())]
+    if not pending:
+        return
+    if not sys.stdin.isatty():
+        raise ValueError(f"Missing settings: {', '.join(pending)}. Set them in the environment or {ENV_FILE}.")
+    print(f"Your settings (saved to {ENV_FILE}; '-' clears an optional value):")
+    for name in pending:
+        question, default, required = SETTINGS[name]
+        print(f"\n{name}\n{HELP[name]}")
+        answer = ask(question, os.environ.get(name) or default, required)
+        os.environ[name] = "" if answer == "-" and not required else answer
+    fd = os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(f"{name}={os.environ.get(name, '')}\n" for name in SETTINGS)
+
 
 # Browser (console) steps
 def find_chrome() -> str:
-    """Google Chrome's executable on macOS or Windows, from its standard install locations."""
+    """Google Chrome's executable: CHROME_PATH, else the standard macOS or Windows install locations."""
     candidates = [
+        *([setting("CHROME_PATH")] if setting("CHROME_PATH") else []),
         "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
         Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "Google/Chrome/Application/chrome.exe",
         Path(os.environ.get("ProgramFiles(x86)", r"C:\Program Files (x86)")) / "Google/Chrome/Application/chrome.exe",
@@ -123,8 +208,7 @@ def find_chrome() -> str:
     for path in candidates:
         if Path(path).exists():
             return str(path)
-    raise FileNotFoundError("Google Chrome not found. Install it, or add its path to find_chrome().")
-DEBUG_PORT = 9222
+    raise FileNotFoundError("Google Chrome not found. Install it, or set CHROME_PATH.")
 PROFILE_DIR = Path(__file__).parent / ".chrome-profile"
 SHOTS_DIR = Path(__file__).parent / "selenium_shots"
 CONSOLE_URL = "https://console.firebase.google.com/u/0/project/{project_id}/overview"
@@ -144,9 +228,9 @@ class AuditReporter:
     def __init__(self, master_db_url: str, master_key_path: str, customer_slug: str):
         self.master_db_url = master_db_url.rstrip("/")
         self.customer_slug = customer_slug
-        self.enabled = os.path.exists(master_key_path)
+        self.enabled = bool(master_db_url) and os.path.isfile(master_key_path)
         if not self.enabled:
-            print(f"[Info] Master key not found at '{master_key_path}'; audit logging skipped.\n")
+            print("[Info] MASTER_RTDB_URL / MASTER_KEY_PATH not set or key file missing; audit logging skipped.\n")
             return
 
         creds = service_account.Credentials.from_service_account_file(
@@ -256,9 +340,10 @@ def download_service_account_key(project_id: str, headers: dict, key_path: str):
     if os.path.exists(key_path):  # don't mint a new key on every re-run
         return
     iam = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts"
-    email = f"{SERVICE_ACCOUNT_ID}@{project_id}.iam.gserviceaccount.com"
+    account_id = setting("SERVICE_ACCOUNT_ID")
+    email = f"{account_id}@{project_id}.iam.gserviceaccount.com"
     res = requests.post(iam, headers=headers, timeout=30, json={
-        "accountId": SERVICE_ACCOUNT_ID,
+        "accountId": account_id,
         "serviceAccount": {"displayName": "Firebase Automation"},
     })
     if res.status_code != 409:
@@ -311,19 +396,20 @@ def gcloud_access_token(email: str) -> str:
 # ----------------- FIREBASE CONSOLE (SELENIUM) -----------------
 def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
     """Launch a normal Chrome (Google rejects sign-in in Selenium-launched browsers), then attach."""
+    port = int(setting("DEBUG_PORT"))
     chrome = subprocess.Popen([
-        find_chrome(), f"--remote-debugging-port={DEBUG_PORT}", f"--user-data-dir={PROFILE_DIR}",
+        find_chrome(), f"--remote-debugging-port={port}", f"--user-data-dir={PROFILE_DIR}",
         "--no-first-run", "--start-fullscreen",
     ])
     deadline = time.time() + 20
     while time.time() < deadline:
         try:
-            socket.create_connection(("127.0.0.1", DEBUG_PORT), timeout=1).close()
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
             break
         except OSError:
             time.sleep(0.5)
     options = webdriver.ChromeOptions()
-    options.debugger_address = f"127.0.0.1:{DEBUG_PORT}"
+    options.debugger_address = f"127.0.0.1:{port}"
     driver = webdriver.Chrome(options=options)
     driver.fullscreen_window()  # covers a window that was already open and ignored --start-fullscreen
     return driver, chrome
@@ -511,14 +597,60 @@ def enable_auth(project_id: str, domains: list[str]):
         chrome.terminate()
 
 
+# ----------------- WEB APP CONFIG -----------------
+def web_config_path(project_id: str, customer_slug: str) -> Path:
+    repo = setting("REPO_DIR")
+    if not repo:
+        return Path(setting("KEY_OUTPUT_DIR")).expanduser() / f"{project_id}-web-config.json"
+    root = Path(repo).expanduser()
+    if not root.is_dir():
+        raise FileNotFoundError(f"REPO_DIR '{root}' is not a folder. Clone your repo first, or run 'configure'.")
+    relative = setting("CONFIG_OUTPUT_PATH").replace("{project_id}", project_id).replace("{customer}", customer_slug)
+    return root / relative
+
+
+def write_web_config(project_id: str, database_url: str, headers: dict, path: Path):
+    """Register a web app (once) and save the client config the configurator needs to reach this project."""
+    fb = "https://firebase.googleapis.com/v1beta1"
+    apps_url = f"{fb}/projects/{project_id}/webApps"
+    apps = check(requests.get(apps_url, headers=headers, timeout=30)).json().get("apps", [])
+    if apps:
+        app_id = apps[0]["appId"]
+    else:
+        res = check(requests.post(apps_url, headers=headers, timeout=30, json={"displayName": "Configurator"}))
+        app_id = wait_operation(fb, res.json()["name"], headers)["response"]["appId"]
+    config = check(requests.get(f"{apps_url}/{app_id}/config", headers=headers, timeout=30)).json()
+    config["databaseURL"] = database_url
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+
+
+def find_database_url(project_id: str, headers: dict) -> str:
+    """URL of the existing default database. It differs by region, so ask instead of guessing."""
+    url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{project_id}/locations/-/instances"
+    instances = check(requests.get(url, headers=headers, timeout=30)).json().get("instances", [])
+    for instance in instances:
+        if instance.get("type") == "DEFAULT_DATABASE":
+            return instance["databaseUrl"]
+    raise LookupError(f"No default Realtime Database found in {project_id}")
+
+
 # ----------------- PROVISIONING -----------------
 def provision(customer_name: str, target_project_id: str, target_key_path: str, extra_domain_input: str,
               db_location: str, create_project: bool, access_token: str = None,
               auth_via_console: bool = False):
     customer_slug = slugify(customer_name)
-    reporter = AuditReporter(MASTER_RTDB_URL, MASTER_KEY_PATH, customer_slug)
+    reporter = AuditReporter(setting("MASTER_RTDB_URL"), os.path.expanduser(setting("MASTER_KEY_PATH")),
+                             customer_slug)
 
-    default_host = extract_hostname(DEFAULT_AUTHORIZED_URL)
+    default_host = extract_hostname(setting("CONFIGURATOR_URL"))
+    if not default_host:
+        raise ValueError("CONFIGURATOR_URL is not a valid URL. Run 'configure'.")
+    config_path = web_config_path(target_project_id, customer_slug)  # fail before creating anything
+    key_dir = Path(setting("KEY_OUTPUT_DIR")).expanduser().resolve()
+    repo = setting("REPO_DIR")
+    if repo and key_dir.is_relative_to(Path(repo).expanduser().resolve()):
+        raise ValueError("KEY_OUTPUT_DIR is inside REPO_DIR; private keys could get committed.")
     extra_host = extract_hostname(extra_domain_input)
 
     # ----------------------------------------------------
@@ -526,7 +658,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
     # ----------------------------------------------------
     step = "01_authenticate_target"
     reporter.log_step(step, "RUNNING", {"project_id": target_project_id})
-    print(f"\n[1/4] Authenticating with target project '{target_project_id}'...")
+    print(f"\n[1/5] Authenticating with target project '{target_project_id}'...")
 
     try:
         target_token = access_token or service_account_token(target_key_path)
@@ -547,7 +679,8 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         reporter.log_step(step, "RUNNING", {"project_id": target_project_id})
         print(f"Creating project '{target_project_id}' and enabling Firebase & APIs...")
         try:
-            key_out = f"{target_project_id}-service-account.json"
+            key_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            key_out = str(key_dir / f"{target_project_id}-service-account.json")
             try:
                 create_firebase_project(target_project_id, customer_name, target_headers, key_out)
             except ToSNotAcceptedError:
@@ -568,7 +701,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         # ----------------------------------------------------
         step = "02_auth_config_and_domains"
         reporter.log_step(step, "RUNNING")
-        print("[2/4] Configuring Anonymous Auth & Authorized Domains...")
+        print("[2/5] Configuring Anonymous Auth & Authorized Domains...")
 
         try:
             get_config_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/config"
@@ -609,7 +742,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         # ----------------------------------------------------
         step = "03_enable_google_provider"
         reporter.log_step(step, "RUNNING")
-        print("[3/4] Enabling Google Identity Provider...")
+        print("[3/5] Enabling Google Identity Provider...")
 
         try:
             idp_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs/google.com"
@@ -638,7 +771,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
     if auth_via_console:
         step = "02_auth_via_console"
         reporter.log_step(step, "RUNNING")
-        print("[2-3/4] Enabling Anonymous & Google sign-in and domains via the Firebase console...")
+        print("[2-3/5] Enabling Anonymous & Google sign-in and domains via the Firebase console...")
         try:
             enable_auth(target_project_id, [h for h in (default_host, extra_host) if h])
             reporter.log_step(step, "SUCCESS")
@@ -652,7 +785,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
     # ----------------------------------------------------
     step = "04_create_realtime_database"
     reporter.log_step(step, "RUNNING", {"location": db_location})
-    print(f"[4/4] Creating Realtime Database instance in {db_location}...")
+    print(f"[4/5] Creating Realtime Database instance in {db_location}...")
 
     try:
         rtdb_url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{target_project_id}/locations/{db_location}/instances?databaseId={target_project_id}-default-rtdb"
@@ -663,7 +796,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
             db_url = rtdb_res.json().get("databaseUrl", "")
             print(f"✔ Realtime Database created: {db_url}")
         elif rtdb_res.status_code == 409 or "Only one default database" in rtdb_res.text:
-            db_url = f"https://{target_project_id}-default-rtdb.firebaseio.com"
+            db_url = find_database_url(target_project_id, target_headers)
             print(f"ℹ Realtime Database already exists for: {target_project_id}")
         else:
             raise Exception(f"HTTP {rtdb_res.status_code}: {rtdb_res.text}")
@@ -673,27 +806,58 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         reporter.log_step(step, "FAILED", {"error": str(e)})
         raise
 
-    print(f"\nAll operations completed and reported successfully for: '{customer_name}'.")
+    step = "05_write_web_config"
+    reporter.log_step(step, "RUNNING")
+    print("[5/5] Writing the web app config...")
+    try:
+        write_web_config(target_project_id, db_url, target_headers, config_path)
+        reporter.log_step(step, "SUCCESS", {"config_file": str(config_path)})
+        print(f"✔ Web config saved to: {config_path}")
+    except Exception as e:
+        reporter.log_step(step, "FAILED", {"error": str(e)})
+        if create_project:
+            raise
+        # interactive mode: the key's roles may not allow managing web apps
+        print(f"[Warning] Web config not written: {e}")
+        config_path = None
+
+    print(f"\nAll operations completed for: '{customer_name}'.")
     return {"project_id": target_project_id, "key_file": key_out, "database_url": db_url,
-            "authorized_domains": authorized_domains}
+            "web_config": str(config_path) if config_path else None, "authorized_domains": authorized_domains}
 
 
-def generate_project_id(base: str = "quickrestoweb") -> str:
+def generate_project_id(base: str) -> str:
     """A fresh, globally-unique Cloud project id (ids are unique across ALL Google accounts,
     so a fixed default collides the moment it's used once)."""
     return f"{base}-{uuid.uuid4().hex[:8]}"
 
 
-def setup_account(gmail: str, project_id: str | None = None,
-                  name: str = "QuickRestoWebProject", region: str = "us-central1") -> dict:
-    """Create and configure the project for `gmail`. Returns project_id, key_file, database_url."""
+def setup_account(gmail: str, project_id: str | None = None, name: str | None = None,
+                  region: str | None = None, extra_domain: str = "") -> dict:
+    """Create and configure the project for `gmail`. Returns project_id, key_file, database_url, web_config."""
     if not EMAIL_RE.match(gmail):
         raise ValueError(f"not a Gmail address: {gmail!r}")
+    if not name:
+        raise ValueError("a customer name is required")
+    configure()
+    if not project_id:
+        project_id = generate_project_id(setting("PROJECT_ID_PREFIX"))
+        print(f"No project id given, using a fresh one: {project_id}")
+    return provision(name, project_id.lower(), "", extra_domain, region or setting("RTDB_LOCATION"), True,
+                     access_token=gcloud_access_token(gmail), auth_via_console=True)
+
+
+def run_setup(gmail, project_id, name, region, domain) -> dict:
+    """`setup` command: ask for whatever was not passed as a flag."""
+    configure()
+    gmail = gmail or ask("\nCustomer's Gmail address. The new Firebase project is owned by it, and you must sign in as it")
+    name = name or ask("\nCustomer or business name, used as the Firebase project name")
     if project_id is None:
-        project_id = generate_project_id()
-        print(f"No --project-id given, using a fresh one: {project_id}")
-    return provision(name, project_id.lower(), "", "", region, True, access_token=gcloud_access_token(gmail),
-                     auth_via_console=True)
+        project_id = ask("\nFirebase project ID (blank = generate a new one; to resume a failed run, type its ID)", required=False)
+    region = region or ask("\nRegion for this customer's database", setting("RTDB_LOCATION"))
+    if domain is None:
+        domain = ask("\nThe customer's own website, if it also needs sign-in (blank = none)", required=False)
+    return setup_account(gmail, project_id, name, region, domain)
 
 
 def run_interactive():
@@ -701,35 +865,40 @@ def run_interactive():
     print("  Firebase Automated Provisioner & Step Auditor   ")
     print("==================================================\n")
 
-    customer_name = input("Enter Customer Name: ").strip()
-    target_project_id = input("Enter Target Customer Firebase Project ID: ").strip().lower()
-    target_key_path = input("Enter path to Target Service Account JSON key: ").strip()
-    extra_domain_input = input("Enter any additional domain/URL (optional, press Enter to skip): ").strip()
-    db_location = input("Enter Realtime DB location [us-central1]: ").strip() or "us-central1"
-    create_project = input("Create this project if it doesn't exist? [y/N]: ").strip().lower() == "y"
+    configure()
+    customer_name = ask("Enter Customer Name")
+    target_project_id = ask("Enter Target Customer Firebase Project ID").lower()
+    target_key_path = ask("Enter path to Target Service Account JSON key")
+    extra_domain_input = ask("Enter any additional domain/URL (optional)", required=False)
+    db_location = ask("Enter Realtime DB location", setting("RTDB_LOCATION"))
+    create_project = ask("Create this project if it doesn't exist? [y/N]", required=False).lower() == "y"
     provision(customer_name, target_project_id, target_key_path, extra_domain_input, db_location, create_project)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = p.add_subparsers(dest="command", required=True)
+    commands.add_parser("configure", help="Set or change your own settings")
 
-    setup = commands.add_parser("setup", help="Create and configure a project for a Gmail account")
-    setup.add_argument("gmail", help="Gmail address that will own the project")
-    setup.add_argument("--project-id", default=None,
-                        help="Defaults to a freshly generated unique id (project ids are global).")
-    setup.add_argument("--name", default="QuickRestoWebProject", help="Project display name")
-    setup.add_argument("--region", default="us-central1", help="Realtime Database location")
+    setup = commands.add_parser("setup", help="Create and configure a project for a customer")
+    setup.add_argument("gmail", nargs="?", help="Gmail address that will own the project")
+    setup.add_argument("--project-id", help="Project ids are global; blank generates a unique one")
+    setup.add_argument("--name", help="Customer / project display name")
+    setup.add_argument("--region", help="Realtime Database location")
+    setup.add_argument("--domain", help="Additional authorized domain")
 
     consent = commands.add_parser("consent", help="Add Firebase to an existing Cloud project via the console")
     consent.add_argument("project_id")
-    consent.add_argument("--shots", default="selenium_shots", help="Directory for step screenshots")
+    consent.add_argument("--shots", default=str(SHOTS_DIR), help="Directory for step screenshots")
 
     commands.add_parser("interactive", help="Prompted mode for an existing project")
 
-    a = p.parse_args()
-    if a.command == "setup":
-        print(setup_account(a.gmail, a.project_id, a.name, a.region))
+    a = p.parse_args(sys.argv[1:] or ["setup"])  # plain run: ask everything
+    load_env_file()
+    if a.command == "configure":
+        configure(reconfigure=True)
+    elif a.command == "setup":
+        print(run_setup(a.gmail, a.project_id, a.name, a.region, a.domain))
     elif a.command == "consent":
         add_firebase(a.project_id.lower(), Path(a.shots))
     else:

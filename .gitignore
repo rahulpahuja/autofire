@@ -1,0 +1,8 @@
+.env
+keys/
+*service-account*.json
+*-web-config.json
+.venv/
+.chrome-profile/
+selenium_shots/
+__pycache__/
