@@ -49,6 +49,7 @@ import sys
 import time
 import uuid
 import venv
+import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -209,19 +210,44 @@ def require_master():
         if not sys.stdin.isatty():
             raise ValueError(message)
         print(f"\n{message}\n")
-        for name in MASTER_SETTINGS:
-            question, _, _ = SETTINGS[name]
-            os.environ[name] = ask(question, setting(name)).strip("\"'")  # Windows "Copy as path" adds quotes
+        prompt_master()
         problems = master_problems()
     save_env(skip=() if confirm_save_master() else MASTER_SETTINGS)
 
 
-def confirm_save_master() -> bool:
+def prompt_master(show_current: bool = True):
+    for name in MASTER_SETTINGS:
+        question, _, _ = SETTINGS[name]
+        answer = ask(question, setting(name) if show_current else "")
+        os.environ[name] = answer.strip("\"'")  # Windows "Copy as path" adds quotes
+
+
+def offer_new_master():
+    """When usable master settings already exist, ask whether to keep them for this run."""
+    if master_problems() or not sys.stdin.isatty():
+        return  # require_master() handles these
+    print("Current master database settings:")
+    for name in MASTER_SETTINGS:
+        print(f"  {name}={setting(name)}")
+    if confirm("Use these? (n enters a new URL and key path)"):
+        return
+    prompt_master(show_current=False)
+    if master_problems():
+        require_master()  # asks again, then asks about saving
+    elif confirm_save_master():
+        save_env()
+
+
+def confirm(question: str) -> bool:
     while True:
-        answer = input(f"Save MASTER_RTDB_URL and MASTER_KEY_PATH to {ENV_FILE}? [y/n]: ").strip().lower()
+        answer = input(f"{question} [y/n]: ").strip().lower()
         if answer in ("y", "n"):
             return answer == "y"
         print("Type y or n.")
+
+
+def confirm_save_master() -> bool:
+    return confirm(f"Save MASTER_RTDB_URL and MASTER_KEY_PATH to {ENV_FILE}?")
 
 
 def save_env(skip: tuple = ()):
@@ -343,10 +369,42 @@ def check(res: requests.Response) -> requests.Response:
     return res
 
 
+def send(method, url: str, attempts: int = 5, **kwargs) -> requests.Response:
+    """`method` is requests.get/post/patch. When Google says the caller can't use the quota project, wait for a
+    new permission to propagate, then open the IAM page and offer to retry."""
+    while True:
+        for attempt in range(1, attempts + 1):
+            res = method(url, timeout=30, **kwargs)
+            if res.status_code != 403 or "USER_PROJECT_DENIED" not in res.text:
+                return res
+            if attempt < attempts:
+                print(f"Waiting for access to the project to take effect ({attempt}/{attempts - 1})...")
+                time.sleep(15)
+        if not sys.stdin.isatty():
+            return res
+        open_permission_page(res.text)
+        if not confirm("Retry now? (n stops the run)"):
+            return res
+
+
+def open_permission_page(error: str):
+    """Show Google's IAM page from the error, in the Chrome profile the console steps sign in with."""
+    link = re.search(r'https://console\.(?:developers|cloud)\.google\.com/[^"\s]+', error)
+    page = link.group(0) if link else "https://console.cloud.google.com/iam-admin/iam"
+    print(f"\nGoogle is refusing access to this project. Opening:\n  {page}\n"
+          "1. Sign in as the customer's Gmail (the project owner).\n"
+          "2. Grant access > add that Gmail with the role 'Service Usage Consumer' > Save.\n"
+          "3. Wait a minute, then answer y below.")
+    try:
+        subprocess.Popen([find_chrome(), f"--user-data-dir={PROFILE_DIR}", page])
+    except OSError:
+        webbrowser.open(page)
+
+
 def wait_operation(api_base: str, name: str, headers: dict, timeout: int = 300):
     deadline = time.time() + timeout
     while time.time() < deadline:
-        res = requests.get(f"{api_base}/{name}", headers=headers, timeout=30)
+        res = send(requests.get, f"{api_base}/{name}", headers=headers)
         res.raise_for_status()
         op = res.json()
         if op.get("done"):
@@ -359,7 +417,7 @@ def wait_operation(api_base: str, name: str, headers: dict, timeout: int = 300):
 
 def start_operation(url: str, api_base: str, headers: dict, body: dict):
     """POST a long-running request and wait for it. A 409 means it already exists."""
-    res = requests.post(url, headers=headers, json=body, timeout=30)
+    res = send(requests.post, url, headers=headers, json=body)
     if res.status_code == 409:
         return
     check(res)
@@ -370,7 +428,7 @@ def grant_roles(project_id: str, email: str, headers: dict):
     crm = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
     member = f"serviceAccount:{email}"
     for _ in range(5):  # a new service account can take a few seconds to propagate
-        policy = check(requests.post(f"{crm}:getIamPolicy", headers=headers, json={}, timeout=30)).json()
+        policy = check(send(requests.post, f"{crm}:getIamPolicy", headers=headers, json={})).json()
         bindings = policy.setdefault("bindings", [])
         for role in SERVICE_ACCOUNT_ROLES:
             binding = next((b for b in bindings if b["role"] == role), None)
@@ -378,7 +436,7 @@ def grant_roles(project_id: str, email: str, headers: dict):
                 bindings.append({"role": role, "members": [member]})
             elif member not in binding["members"]:
                 binding["members"].append(member)
-        res = requests.post(f"{crm}:setIamPolicy", headers=headers, json={"policy": policy}, timeout=30)
+        res = send(requests.post, f"{crm}:setIamPolicy", headers=headers, json={"policy": policy})
         if res.ok:
             return
         time.sleep(3)
@@ -391,14 +449,14 @@ def download_service_account_key(project_id: str, headers: dict, key_path: str):
     iam = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts"
     account_id = setting("SERVICE_ACCOUNT_ID")
     email = f"{account_id}@{project_id}.iam.gserviceaccount.com"
-    res = requests.post(iam, headers=headers, timeout=30, json={
+    res = send(requests.post, iam, headers=headers, json={
         "accountId": account_id,
         "serviceAccount": {"displayName": "Firebase Automation"},
     })
     if res.status_code != 409:
         check(res)
     grant_roles(project_id, email, headers)
-    res = check(requests.post(f"{iam}/{email}/keys", headers=headers, json={}, timeout=30))
+    res = check(send(requests.post, f"{iam}/{email}/keys", headers=headers, json={}))
     fd = os.open(key_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(base64.b64decode(res.json()["privateKeyData"]))
@@ -662,13 +720,13 @@ def write_web_config(project_id: str, database_url: str, headers: dict, path: Pa
     """Register a web app (once) and save the client config the configurator needs to reach this project."""
     fb = "https://firebase.googleapis.com/v1beta1"
     apps_url = f"{fb}/projects/{project_id}/webApps"
-    apps = check(requests.get(apps_url, headers=headers, timeout=30)).json().get("apps", [])
+    apps = check(send(requests.get, apps_url, headers=headers)).json().get("apps", [])
     if apps:
         app_id = apps[0]["appId"]
     else:
-        res = check(requests.post(apps_url, headers=headers, timeout=30, json={"displayName": "Configurator"}))
+        res = check(send(requests.post, apps_url, headers=headers, json={"displayName": "Configurator"}))
         app_id = wait_operation(fb, res.json()["name"], headers)["response"]["appId"]
-    config = check(requests.get(f"{apps_url}/{app_id}/config", headers=headers, timeout=30)).json()
+    config = check(send(requests.get, f"{apps_url}/{app_id}/config", headers=headers)).json()
     config["databaseURL"] = database_url
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
@@ -677,7 +735,7 @@ def write_web_config(project_id: str, database_url: str, headers: dict, path: Pa
 def find_database_url(project_id: str, headers: dict) -> str:
     """URL of the existing default database. It differs by region, so ask instead of guessing."""
     url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{project_id}/locations/-/instances"
-    instances = check(requests.get(url, headers=headers, timeout=30)).json().get("instances", [])
+    instances = check(send(requests.get, url, headers=headers)).json().get("instances", [])
     for instance in instances:
         if instance.get("type") == "DEFAULT_DATABASE":
             return instance["databaseUrl"]
@@ -754,11 +812,11 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
 
         try:
             get_config_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/config"
-            get_res = requests.get(get_config_url, headers=target_headers)
+            get_res = send(requests.get, get_config_url, headers=target_headers)
             if get_res.status_code == 404:  # Identity Platform isn't initialized on a fresh project
                 init_url = f"https://identitytoolkit.googleapis.com/v2/projects/{target_project_id}/identityPlatform:initializeAuth"
-                check(requests.post(init_url, headers=target_headers, json={}, timeout=30))
-                get_res = requests.get(get_config_url, headers=target_headers)
+                check(send(requests.post, init_url, headers=target_headers, json={}))
+                get_res = send(requests.get, get_config_url, headers=target_headers)
 
             authorized_domains = ["localhost", "127.0.0.1"]
             if get_res.status_code == 200:
@@ -776,7 +834,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
                 "authorizedDomains": authorized_domains
             }
 
-            patch_res = requests.patch(patch_url, headers=target_headers, json=patch_body)
+            patch_res = send(requests.patch, patch_url, headers=target_headers, json=patch_body)
             if not patch_res.ok:
                 raise Exception(f"HTTP {patch_res.status_code}: {patch_res.text}")
 
@@ -795,7 +853,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
 
         try:
             idp_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs/google.com"
-            check_idp = requests.get(idp_url, headers=target_headers)
+            check_idp = send(requests.get, idp_url, headers=target_headers)
 
             idp_payload = {
                 "name": f"projects/{target_project_id}/defaultSupportedIdpConfigs/google.com",
@@ -804,9 +862,9 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
 
             if check_idp.status_code == 404:
                 create_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs?idpId=google.com"
-                idp_res = requests.post(create_url, headers=target_headers, json=idp_payload)
+                idp_res = send(requests.post, create_url, headers=target_headers, json=idp_payload)
             else:
-                idp_res = requests.patch(f"{idp_url}?updateMask=enabled", headers=target_headers, json=idp_payload)
+                idp_res = send(requests.patch, f"{idp_url}?updateMask=enabled", headers=target_headers, json=idp_payload)
 
             if not idp_res.ok:
                 raise Exception(f"HTTP {idp_res.status_code}: {idp_res.text}")
@@ -838,7 +896,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
 
     try:
         rtdb_url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{target_project_id}/locations/{db_location}/instances?databaseId={target_project_id}-default-rtdb"
-        rtdb_res = requests.post(rtdb_url, headers=target_headers, json={"type": "DEFAULT_DATABASE"})
+        rtdb_res = send(requests.post, rtdb_url, headers=target_headers, json={"type": "DEFAULT_DATABASE"})
 
         db_url = ""
         if rtdb_res.status_code == 200:
@@ -900,6 +958,7 @@ def setup_account(gmail: str, project_id: str | None = None, name: str | None = 
 def run_setup(gmail, project_id, name, region, domain) -> dict:
     """`setup` command: ask for whatever was not passed as a flag."""
     configure()
+    offer_new_master()
     require_master()  # before asking about the customer
     gmail = gmail or ask("\nCustomer's Gmail address. The new Firebase project is owned by it, and you must sign in as it")
     name = name or ask("\nCustomer or business name, used as the Firebase project name")
@@ -917,6 +976,7 @@ def run_interactive():
     print("==================================================\n")
 
     configure()
+    offer_new_master()
     require_master()
     customer_name = ask("Enter Customer Name")
     target_project_id = ask("Enter Target Customer Firebase Project ID").lower()
