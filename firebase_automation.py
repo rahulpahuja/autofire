@@ -18,7 +18,7 @@ Commands (no command = setup):
         which needs billing on the project).
 
 Master database setup (required, once). Every run records its steps there.
-    1. Open https://console.firebase.google.com and your OWN project (not a customer's). Create one if needed.
+    1. Sign in with your ADMIN account at https://console.firebase.google.com, open your OWN project. Create one if needed.
     2. Build > Realtime Database > Create Database. Copy the URL shown above the data.
     3. Gear icon > Project settings > Service accounts > Generate new private key (downloads a .json file).
     4. Move that file outside any git repo, e.g. C:\\keys\\master.json. It is a secret: never commit or share it.
@@ -132,8 +132,8 @@ SETTINGS = {
     "REPO_DIR": ("Local folder of your configurator git repo, for customer web configs (blank = none)", "", False),
     "CONFIG_OUTPUT_PATH": ("Web config path inside the repo ({project_id} and {customer} are replaced)",
                            "firebase-configs/{project_id}.json", True),
-    "MASTER_RTDB_URL": ("URL of your master Realtime Database for step reports", "", True),
-    "MASTER_KEY_PATH": ("Path to your master service-account key JSON", "", True),
+    "MASTER_RTDB_URL": ("ADMIN account: URL of your master Realtime Database for step reports", "", True),
+    "MASTER_KEY_PATH": ("ADMIN account: path to your master service-account key JSON", "", True),
     "RTDB_LOCATION": ("Default Realtime Database region", "us-central1", True),
     "PROJECT_ID_PREFIX": ("Prefix for generated customer project ids", "customer", True),
     "SERVICE_ACCOUNT_ID": ("Name of the service account created in each project", "firebase-automation", True),
@@ -151,9 +151,9 @@ HELP = {
                 "Example: ~/code/configurator",
     "CONFIG_OUTPUT_PATH": "Where inside that folder each customer's Firebase web config is saved. "
                           "Your configurator must read it from there.",
-    "MASTER_RTDB_URL": "YOUR own database that tracks customer onboarding steps (not a customer's).\n"
+    "MASTER_RTDB_URL": "[ADMIN account] YOUR own database that tracks customer onboarding steps (not a customer's).\n"
                        "Firebase console > your project > Realtime Database > the URL above the data.",
-    "MASTER_KEY_PATH": "The private key file that lets this script write to that database.\n"
+    "MASTER_KEY_PATH": "[ADMIN account] The private key file that lets this script write to that database.\n"
                        "Firebase console > your project > Project settings > Service accounts > Generate new private key.",
     "RTDB_LOCATION": "Where new customer databases are hosted: us-central1, europe-west1 or asia-southeast1.",
     "PROJECT_ID_PREFIX": "Start of auto-generated customer project ids, e.g. 'acme' gives acme-1a2b3c4d. "
@@ -163,6 +163,16 @@ HELP = {
     "CHROME_PATH": "Only needed if Google Chrome is installed somewhere unusual.",
     "DEBUG_PORT": "Local port used to control Chrome. Keep the default unless it is already in use.",
 }
+
+
+CUSTOMER_GMAIL = ""  # set by setup_account(); names the right account in sign-in messages
+
+ACCOUNTS_HELP = """
+Two different Google accounts are used:
+  ADMIN    = YOUR account. Only for the master database (its URL and key file).
+  CUSTOMER = the business owner's Gmail. It owns the new project.
+             Sign in with it in EVERY browser window this script opens.
+"""
 
 
 def load_env_file():
@@ -369,9 +379,10 @@ def check(res: requests.Response) -> requests.Response:
     return res
 
 
-def send(method, url: str, attempts: int = 5, **kwargs) -> requests.Response:
-    """`method` is requests.get/post/patch. When Google says the caller can't use the quota project, wait for a
-    new permission to propagate, then open the IAM page and offer to retry."""
+def send(method, url: str, attempts: int = 21, **kwargs) -> requests.Response:
+    """`method` is requests.get/post/patch. When Google says the caller can't use the quota project, wait up to
+    5 minutes for access to propagate, then offer to grant the role, else open the IAM page and offer to retry."""
+    offered_grant = False
     while True:
         for attempt in range(1, attempts + 1):
             res = method(url, timeout=30, **kwargs)
@@ -382,9 +393,40 @@ def send(method, url: str, attempts: int = 5, **kwargs) -> requests.Response:
                 time.sleep(15)
         if not sys.stdin.isatty():
             return res
+        headers = kwargs.get("headers") or {}
+        project_id = headers.get("x-goog-user-project")
+        if CUSTOMER_GMAIL and project_id and not offered_grant:
+            offered_grant = True
+            if confirm(f"Grant 'Service Usage Consumer' on {project_id} to the CUSTOMER account {CUSTOMER_GMAIL}?"):
+                if grant_service_usage(project_id, CUSTOMER_GMAIL, headers):
+                    continue  # wait again while the new role takes effect
         open_permission_page(res.text)
         if not confirm("Retry now? (n stops the run)"):
             return res
+
+
+def grant_service_usage(project_id: str, gmail: str, headers: dict) -> bool:
+    """Give `gmail` the role Google's error asks for. Sent without the quota project, which is what is refused."""
+    headers = {k: v for k, v in headers.items() if k != "x-goog-user-project"}
+    crm = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
+    res = requests.post(f"{crm}:getIamPolicy", headers=headers, json={}, timeout=30)
+    if res.ok:
+        policy = res.json()
+        role, member = "roles/serviceusage.serviceUsageConsumer", f"user:{gmail}"
+        bindings = policy.setdefault("bindings", [])
+        binding = next((b for b in bindings if b["role"] == role), None)
+        if binding is None:
+            bindings.append({"role": role, "members": [member]})
+        elif member not in binding["members"]:
+            binding["members"].append(member)
+        res = requests.post(f"{crm}:setIamPolicy", headers=headers, json={"policy": policy}, timeout=30)
+    if res.ok:
+        print("Role granted.")
+        return True
+    print(f"Could not grant the role (HTTP {res.status_code}). {gmail} does not appear to manage {project_id}: "
+          "it was probably created by another account, or the ID was mistyped. "
+          "Run again and leave the project ID blank.")
+    return False
 
 
 def open_permission_page(error: str):
@@ -392,7 +434,7 @@ def open_permission_page(error: str):
     link = re.search(r'https://console\.(?:developers|cloud)\.google\.com/[^"\s]+', error)
     page = link.group(0) if link else "https://console.cloud.google.com/iam-admin/iam"
     print(f"\nGoogle is refusing access to this project. Opening:\n  {page}\n"
-          "1. Sign in as the customer's Gmail (the project owner).\n"
+          f"1. Sign in as the CUSTOMER account {CUSTOMER_GMAIL} (the project owner), not your ADMIN account.\n"
           "2. Grant access > add that Gmail with the role 'Service Usage Consumer' > Save.\n"
           "3. Wait a minute, then answer y below.")
     try:
@@ -502,7 +544,7 @@ def gcloud_access_token(email: str) -> str:
     cmd = [gcloud, "auth", "print-access-token", f"--account={email}"]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        print(f"'{email}' is not logged in to gcloud. Opening the browser to sign in...")
+        print(f"Opening the browser: sign in as the CUSTOMER account {email}, not your ADMIN account.")
         subprocess.run([gcloud, "auth", "login", email], check=True)
         result = subprocess.run(cmd, capture_output=True, text=True, check=True)
     return result.stdout.strip()
@@ -534,7 +576,8 @@ def wait_for_sign_in(driver: webdriver.Chrome, url: str):
     driver.get(url)
     if "accounts.google.com" not in driver.current_url:
         return
-    print(f"Sign in to your Google account in the Chrome window (waiting up to {SIGN_IN_TIMEOUT}s)...")
+    print(f"In the Chrome window sign in as the CUSTOMER account {CUSTOMER_GMAIL or '(the project owner)'}, "
+          f"not your ADMIN account (waiting up to {SIGN_IN_TIMEOUT}s)...")
     deadline = time.time() + SIGN_IN_TIMEOUT
     while "accounts.google.com" in driver.current_url:
         if time.time() > deadline:
@@ -954,6 +997,8 @@ def setup_account(gmail: str, project_id: str | None = None, name: str | None = 
         raise ValueError(f"not a Gmail address: {gmail!r}")
     if not name:
         raise ValueError("a customer name is required")
+    global CUSTOMER_GMAIL
+    CUSTOMER_GMAIL = gmail
     configure()
     require_master()  # before sign-in and before anything is created
     if not project_id:
@@ -965,16 +1010,17 @@ def setup_account(gmail: str, project_id: str | None = None, name: str | None = 
 
 def run_setup(gmail, project_id, name, region, domain) -> dict:
     """`setup` command: ask for whatever was not passed as a flag."""
+    print(ACCOUNTS_HELP)
     configure()
     offer_new_master()
     require_master()  # before asking about the customer
-    gmail = gmail or ask("\nCustomer's Gmail address. The new Firebase project is owned by it, and you must sign in as it")
-    name = name or ask("\nCustomer or business name, used as the Firebase project name")
+    gmail = gmail or ask("\nCUSTOMER account: the business owner's Gmail (not your ADMIN Gmail)")
+    name = name or ask("\nCUSTOMER: business name, used as the Firebase project name")
     if project_id is None:
-        project_id = ask("\nFirebase project ID (blank = generate a new one; to resume a failed run, type its ID)", required=False)
-    region = region or ask("\nRegion for this customer's database", setting("RTDB_LOCATION"))
+        project_id = ask("\nCUSTOMER: Firebase project ID (blank = generate a new one; to resume a failed run, type its ID)", required=False)
+    region = region or ask("\nCUSTOMER: region for the database", setting("RTDB_LOCATION"))
     if domain is None:
-        domain = ask("\nThe customer's own website, if it also needs sign-in (blank = none)", required=False)
+        domain = ask("\nCUSTOMER: their own website, if it also needs sign-in (blank = none)", required=False)
     return setup_account(gmail, project_id, name, region, domain)
 
 
@@ -983,12 +1029,13 @@ def run_interactive():
     print("  Firebase Automated Provisioner & Step Auditor   ")
     print("==================================================\n")
 
+    print(ACCOUNTS_HELP)
     configure()
     offer_new_master()
     require_master()
-    customer_name = ask("Enter Customer Name")
-    target_project_id = ask("Enter Target Customer Firebase Project ID").lower()
-    target_key_path = ask("Enter path to Target Service Account JSON key")
+    customer_name = ask("CUSTOMER: business name")
+    target_project_id = ask("CUSTOMER: Firebase project ID").lower()
+    target_key_path = ask("CUSTOMER: path to their project's service account JSON key (not your ADMIN key)")
     extra_domain_input = ask("Enter any additional domain/URL (optional)", required=False)
     db_location = ask("Enter Realtime DB location", setting("RTDB_LOCATION"))
     create_project = ask("Create this project if it doesn't exist? [y/N]", required=False).lower() == "y"
@@ -1016,6 +1063,7 @@ def main():
     a = p.parse_args(sys.argv[1:] or ["setup"])  # plain run: ask everything
     load_env_file()
     if a.command == "configure":
+        print(ACCOUNTS_HELP)
         configure(reconfigure=True)
     elif a.command == "setup":
         print(run_setup(a.gmail, a.project_id, a.name, a.region, a.domain))
