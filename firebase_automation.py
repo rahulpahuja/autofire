@@ -80,6 +80,10 @@ def ensure_dependencies():
             subprocess.check_call([python, "-m", "ensurepip", "--upgrade"])
     print(f"Installing missing dependencies: {', '.join(missing)}...")
     subprocess.check_call([python, "-m", "pip", "install", "-q", *missing])
+    if os.name == "nt":
+        # Windows exec ends this process at once, so the shell would take the console back and run typed
+        # answers as commands. Stay alive until the child finishes.
+        sys.exit(subprocess.call([python, *sys.argv]))
     os.execv(python, [python, *sys.argv])
 
 
