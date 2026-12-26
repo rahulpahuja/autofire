@@ -187,16 +187,39 @@ def ask(question: str, default: str = "", required: bool = True) -> str:
         print("A value is required.")
 
 
-def require_master():
-    """Stop, printing the setup steps, unless the master database URL and key file are both usable."""
-    missing = [n for n in ("MASTER_RTDB_URL", "MASTER_KEY_PATH") if not setting(n)]
+MASTER_SETTINGS = ("MASTER_RTDB_URL", "MASTER_KEY_PATH")
+
+
+def master_problems() -> list[str]:
+    missing = [n for n in MASTER_SETTINGS if not setting(n)]
     key_path = os.path.expanduser(setting("MASTER_KEY_PATH"))
     if key_path and not os.path.isfile(key_path):
         missing.append(f"key file (nothing at {key_path})")
-    if not missing:
+    return missing
+
+
+def require_master():
+    """Print the setup steps and ask until the master database URL and key file are usable; stop without a terminal."""
+    problems = master_problems()
+    if not problems:
         return
     steps = "Master database setup" + (__doc__ or "").partition("Master database setup")[2].partition("\n\n")[0]
-    raise ValueError(f"Master database not configured. Missing: {', '.join(missing)}\n\n{steps}")
+    while problems:
+        message = f"Master database not configured. Missing: {', '.join(problems)}\n\n{steps}"
+        if not sys.stdin.isatty():
+            raise ValueError(message)
+        print(f"\n{message}\n")
+        for name in MASTER_SETTINGS:
+            question, _, _ = SETTINGS[name]
+            os.environ[name] = ask(question, setting(name)).strip("\"'")  # Windows "Copy as path" adds quotes
+        problems = master_problems()
+    save_env()
+
+
+def save_env():
+    fd = os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.writelines(f"{name}={os.environ.get(name, '')}\n" for name in SETTINGS)
 
 
 def configure(reconfigure: bool = False):
@@ -214,9 +237,7 @@ def configure(reconfigure: bool = False):
         print(f"\n{name}\n{HELP[name]}")
         answer = ask(question, os.environ.get(name) or default, required)
         os.environ[name] = "" if answer == "-" and not required else answer
-    fd = os.open(ENV_FILE, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.writelines(f"{name}={os.environ.get(name, '')}\n" for name in SETTINGS)
+    save_env()
 
 
 # Browser (console) steps
