@@ -25,7 +25,7 @@ python3 firebase_automation.py configure
 
 This asks for your configurator URL, repo folder, master database URL and key path, region and naming. Answers are saved to `.env`. Environment variables override `.env`. `.env.example` lists every setting. Run `configure` again to change answers.
 
-## 2. Master database (optional, once)
+## 2. Master database (required, once)
 
 It records each provisioning step under `/customer_onboarding/{customer}/steps/`.
 

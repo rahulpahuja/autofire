@@ -17,6 +17,14 @@ Commands (no command = setup):
         Prompted mode for an existing project, using a service-account key (auth via the API,
         which needs billing on the project).
 
+Master database setup (required, once). Every run records its steps there.
+    1. Open https://console.firebase.google.com and your OWN project (not a customer's). Create one if needed.
+    2. Build > Realtime Database > Create Database. Copy the URL shown above the data.
+    3. Gear icon > Project settings > Service accounts > Generate new private key (downloads a .json file).
+    4. Move that file outside any git repo, e.g. C:\\keys\\master.json. It is a secret: never commit or share it.
+    5. Run: python firebase_automation.py configure
+    6. MASTER_RTDB_URL = the database URL. MASTER_KEY_PATH = full path of the .json file, without quotes.
+
 Settings come from environment variables, then .env (see .env.example), then prompts.
 
 As a library (uses the same settings):
@@ -123,8 +131,8 @@ SETTINGS = {
     "REPO_DIR": ("Local folder of your configurator git repo, for customer web configs (blank = none)", "", False),
     "CONFIG_OUTPUT_PATH": ("Web config path inside the repo ({project_id} and {customer} are replaced)",
                            "firebase-configs/{project_id}.json", True),
-    "MASTER_RTDB_URL": ("URL of your master Realtime Database for step reports (blank = no reports)", "", False),
-    "MASTER_KEY_PATH": ("Path to your master service-account key JSON (blank = no reports)", "", False),
+    "MASTER_RTDB_URL": ("URL of your master Realtime Database for step reports", "", True),
+    "MASTER_KEY_PATH": ("Path to your master service-account key JSON", "", True),
     "RTDB_LOCATION": ("Default Realtime Database region", "us-central1", True),
     "PROJECT_ID_PREFIX": ("Prefix for generated customer project ids", "customer", True),
     "SERVICE_ACCOUNT_ID": ("Name of the service account created in each project", "firebase-automation", True),
@@ -177,6 +185,18 @@ def ask(question: str, default: str = "", required: bool = True) -> str:
         if answer or not required:
             return answer
         print("A value is required.")
+
+
+def require_master():
+    """Stop, printing the setup steps, unless the master database URL and key file are both usable."""
+    missing = [n for n in ("MASTER_RTDB_URL", "MASTER_KEY_PATH") if not setting(n)]
+    key_path = os.path.expanduser(setting("MASTER_KEY_PATH"))
+    if key_path and not os.path.isfile(key_path):
+        missing.append(f"key file (nothing at {key_path})")
+    if not missing:
+        return
+    steps = "Master database setup" + (__doc__ or "").partition("Master database setup")[2].partition("\n\n")[0]
+    raise ValueError(f"Master database not configured. Missing: {', '.join(missing)}\n\n{steps}")
 
 
 def configure(reconfigure: bool = False):
@@ -232,10 +252,7 @@ class AuditReporter:
     def __init__(self, master_db_url: str, master_key_path: str, customer_slug: str):
         self.master_db_url = master_db_url.rstrip("/")
         self.customer_slug = customer_slug
-        self.enabled = bool(master_db_url) and os.path.isfile(master_key_path)
-        if not self.enabled:
-            print("[Info] MASTER_RTDB_URL / MASTER_KEY_PATH not set or key file missing; audit logging skipped.\n")
-            return
+        require_master()
 
         creds = service_account.Credentials.from_service_account_file(
             master_key_path,
@@ -248,8 +265,6 @@ class AuditReporter:
         """
         step_state: PENDING | RUNNING | SUCCESS | FAILED
         """
-        if not self.enabled:
-            return
         timestamp = datetime.now(timezone.utc).isoformat()
         payload = {
             "step_name": step_name,
@@ -844,6 +859,7 @@ def setup_account(gmail: str, project_id: str | None = None, name: str | None = 
     if not name:
         raise ValueError("a customer name is required")
     configure()
+    require_master()  # before sign-in and before anything is created
     if not project_id:
         project_id = generate_project_id(setting("PROJECT_ID_PREFIX"))
         print(f"No project id given, using a fresh one: {project_id}")
@@ -854,6 +870,7 @@ def setup_account(gmail: str, project_id: str | None = None, name: str | None = 
 def run_setup(gmail, project_id, name, region, domain) -> dict:
     """`setup` command: ask for whatever was not passed as a flag."""
     configure()
+    require_master()  # before asking about the customer
     gmail = gmail or ask("\nCustomer's Gmail address. The new Firebase project is owned by it, and you must sign in as it")
     name = name or ask("\nCustomer or business name, used as the Firebase project name")
     if project_id is None:
@@ -870,6 +887,7 @@ def run_interactive():
     print("==================================================\n")
 
     configure()
+    require_master()
     customer_name = ask("Enter Customer Name")
     target_project_id = ask("Enter Target Customer Firebase Project ID").lower()
     target_key_path = ask("Enter path to Target Service Account JSON key")
