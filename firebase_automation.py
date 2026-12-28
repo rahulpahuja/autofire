@@ -727,12 +727,33 @@ def try_add_domain(driver: webdriver.Chrome, candidate: str) -> bool:
     return True
 
 
+def add_domains_via_api(project_id: str, domains: list[str], headers: dict):
+    """Whitelist `domains` with the Auth admin API. Works without billing once the console has turned Auth on."""
+    url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{project_id}/config"
+    current = check(send(requests.get, url, attempts=5, headers=headers)).json().get("authorizedDomains", [])
+    missing = [d for d in domains if d not in current]
+    if not missing:
+        return
+    res = check(send(requests.patch, f"{url}?updateMask=authorizedDomains", attempts=5, headers=headers,
+                     json={"authorizedDomains": current + missing}))
+    rejected = set(missing) - set(res.json().get("authorizedDomains", []))
+    if rejected:
+        raise RuntimeError(f"not in the saved domain list: {', '.join(sorted(rejected))}")
+
+
+def open_authorized_domains(driver: webdriver.Chrome):
+    try:
+        click_text(driver, "Authorized domains")
+    except LookupError:
+        click_text(driver, "Authorised domains", timeout=3)  # British and Indian English consoles
+
+
 def add_domains(driver: webdriver.Chrome, base: str, domains: list[str]):
     """Whitelist each domain. Firebase normally wants a bare hostname, so try the URL forms first, then fall back."""
     for domain in domains:
         driver.get(f"{base}/settings")
         time.sleep(5)
-        click_text(driver, "Authorized domains")
+        open_authorized_domains(driver)
         time.sleep(2)
         if domain in page_text(driver):
             continue
@@ -745,13 +766,13 @@ def add_domains(driver: webdriver.Chrome, base: str, domains: list[str]):
         driver.save_screenshot(str(SHOTS_DIR / f"auth_domain_{domain}.png"))
         driver.refresh()
         time.sleep(5)
-        click_text(driver, "Authorized domains")
+        open_authorized_domains(driver)
         time.sleep(2)
         if domain not in page_text(driver):
             raise RuntimeError(f"'{domain}' is not in the saved domain list")
 
 
-def enable_auth(project_id: str, domains: list[str]):
+def enable_auth(project_id: str, domains: list[str], headers: dict):
     """Turn on Anonymous and Google sign-in and whitelist domains, via the console (no billing needed)."""
     SHOTS_DIR.mkdir(exist_ok=True)
     base = AUTH_BASE.format(project_id=project_id)
@@ -780,7 +801,11 @@ def enable_auth(project_id: str, domains: list[str]):
             click_text(driver, "Save", timeout=5, allow_hidden=True)
             time.sleep(3)
             driver.save_screenshot(str(SHOTS_DIR / f"auth_{provider.lower()}_saved.png"))
-        add_domains(driver, base, domains)
+        try:
+            add_domains_via_api(project_id, domains, headers)
+        except Exception as e:
+            print(f"Could not add the domains through the API ({e}); using the console page instead...")
+            add_domains(driver, base, domains)
     finally:
         driver.quit()
         chrome.terminate()
@@ -964,7 +989,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         reporter.log_step(step, "RUNNING")
         print("[2-3/5] Enabling Anonymous & Google sign-in and domains via the Firebase console...")
         try:
-            enable_auth(target_project_id, [h for h in (default_host, extra_host) if h])
+            enable_auth(target_project_id, [h for h in (default_host, extra_host) if h], target_headers)
             reporter.log_step(step, "SUCCESS")
             print("✔ Auth configured in the console.")
         except Exception as e:
