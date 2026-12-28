@@ -1,6 +1,6 @@
 .env
 keys/
-*service-account*.json
+*service-account*.json*
 *-web-config.json
 .venv/
 .chrome-profile/

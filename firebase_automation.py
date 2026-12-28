@@ -405,6 +405,10 @@ class ToSNotAcceptedError(Exception):
     a browser; the API refuses to do it. We handle this by driving the console (see add_firebase)."""
 
 
+class GoogleApiError(Exception):
+    """Google answered a request with an error."""
+
+
 class ProjectAccessDeniedError(Exception):
     """Google still refuses to let the signed-in account use the project as its quota project."""
 
@@ -423,7 +427,7 @@ def check(res: requests.Response) -> requests.Response:
                 f"project and starts the wait over.\n{res.text}")
         if res.status_code == 400 and "UREQ_TOS_NOT_ACCEPTED" in res.text:
             raise ToSNotAcceptedError(res.text)
-        raise Exception(f"HTTP {res.status_code}: {res.text}")
+        raise GoogleApiError(f"HTTP {res.status_code}: {res.text}")
     return res
 
 
@@ -480,6 +484,79 @@ def start_operation(url: str, api_base: str, headers: dict, body: dict, **send_o
     wait_operation(api_base, res.json()["name"], headers)
 
 
+def ensure(what: str, is_done, do, checks: int = 10):
+    """Skip `do` when `is_done()` says Google already has `what`; otherwise do it and check that it took effect."""
+    error = None
+
+    def verified() -> bool:
+        nonlocal error
+        try:
+            return bool(is_done())
+        except GoogleApiError as e:  # a new project can refuse reads for a while; `do` reports lasting problems
+            error = e
+            return False
+
+    if verified():
+        print(f"  ✔ {what}: already done, skipped")
+        return
+    print(f"  … {what}")
+    do()
+    for attempt in range(1, checks + 1):
+        if verified():
+            print(f"  ✔ {what}: done and checked")
+            return
+        if attempt < checks:
+            time.sleep(3)  # Google's reads can lag behind its writes
+    raise RuntimeError(f"{what}: the step ran, but Google does not show it as done. Run again with the same "
+                       f"project ID to retry it.{f' Last error: {error}' if error else ''}")
+
+
+def project_exists(project_id: str, headers: dict) -> bool:
+    res = requests.get(f"https://cloudresourcemanager.googleapis.com/v3/projects/{project_id}",
+                       headers=headers, timeout=30)
+    if res.status_code in (403, 404):  # 403 also means "no such project"
+        return False
+    if check(res).json().get("state") == "DELETE_REQUESTED":
+        raise RuntimeError(f"Project {project_id} is scheduled for deletion. Restore it or use another project.")
+    return True
+
+
+def create_project(project_id: str, display_name: str, headers: dict):
+    crm = "https://cloudresourcemanager.googleapis.com/v3"
+    res = send(requests.post, f"{crm}/projects", headers=headers,
+               json={"projectId": project_id, "displayName": display_name[:30]})
+    if res.status_code == 409:
+        raise RuntimeError(f"The project ID {project_id} is taken, and this Gmail cannot open that project. "
+                           "Sign in with the Gmail that created it, or leave the project ID blank.")
+    wait_operation(crm, check(res).json()["name"], headers)
+
+
+def apis_enabled(project_id: str, headers: dict) -> bool:
+    names = [f"projects/{project_id}/services/{api}" for api in REQUIRED_APIS]
+    res = check(requests.get(f"https://serviceusage.googleapis.com/v1/projects/{project_id}/services:batchGet",
+                             headers=headers, params={"names": names}, timeout=30))
+    enabled = [s for s in res.json().get("services", []) if s.get("state") == "ENABLED"]
+    return len(enabled) == len(REQUIRED_APIS)
+
+
+def resource_exists(url: str, headers: dict, **send_options) -> bool:
+    res = send(requests.get, url, headers=headers, **send_options)
+    return res.status_code != 404 and check(res).ok
+
+
+def firebase_added(project_id: str, headers: dict) -> bool:
+    res = send(requests.get, f"https://firebase.googleapis.com/v1beta1/projects/{project_id}", headers=headers,
+               attempts=1)
+    return res.ok  # not readable yet counts as not added: adding it again is harmless
+
+
+def roles_granted(project_id: str, email: str, headers: dict) -> bool:
+    url = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}:getIamPolicy"
+    bindings = check(send(requests.post, url, headers=headers, json={})).json().get("bindings", [])
+    held = {b["role"] for b in bindings if f"serviceAccount:{email}" in b.get("members", []) and "condition" not in b}
+    return held.issuperset(SERVICE_ACCOUNT_ROLES)
+
+
 def grant_roles(project_id: str, email: str, headers: dict):
     crm = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
     member = f"serviceAccount:{email}"
@@ -499,41 +576,53 @@ def grant_roles(project_id: str, email: str, headers: dict):
     check(res)
 
 
-def download_service_account_key(project_id: str, headers: dict, key_path: str) -> str:
-    """Save a key for the project's service account and return where it ended up."""
+def key_is_active(key_path: str, headers: dict) -> bool:
+    """Whether Google still accepts the saved key (it may have been deleted or disabled in the console)."""
+    try:
+        key = json.loads(Path(key_path).read_text(encoding="utf-8"))
+        account = f"projects/{key['project_id']}/serviceAccounts/{key['client_email']}"
+        url = f"https://iam.googleapis.com/v1/{account}/keys/{key['private_key_id']}"
+    except (ValueError, KeyError, TypeError):  # incomplete or damaged file
+        return False
+    res = send(requests.get, url, headers=headers)
+    return res.status_code != 404 and not check(res).json().get("disabled", False)
+
+
+def download_service_account_key(project_id: str, email: str, headers: dict, key_path: str) -> str:
+    """Return the path of a working key for the project's service account, creating one only if none is saved."""
     # Used when Windows refuses the chosen folder (OneDrive sync, Controlled Folder Access).
     fallback = Path.home() / ".firebase-automation" / "keys" / Path(key_path).name
     for existing in (key_path, str(fallback)):
         if os.path.exists(existing):  # don't mint a new key on every re-run
-            return existing
-    iam = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts"
-    account_id = setting("SERVICE_ACCOUNT_ID")
-    email = f"{account_id}@{project_id}.iam.gserviceaccount.com"
-    res = send(requests.post, iam, headers=headers, json={
-        "accountId": account_id,
-        "serviceAccount": {"displayName": "Firebase Automation"},
-    })
-    if res.status_code != 409:
-        check(res)
-    grant_roles(project_id, email, headers)
+            if key_is_active(existing, headers):
+                print("  ✔ Service account key: already saved and active, skipped")
+                return existing
+            unusable = f"{existing}.unusable-{int(time.time())}"
+            os.replace(existing, unusable)
+            print(f"  Google no longer accepts the saved key. Kept as {unusable}; creating a new one.")
+    print("  … Service account key")
+    url = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts/{email}/keys"
     for delay in (2, 4, 8, 16, 32, 60):  # IAM is eventually consistent: a new account can 404 for a while
-        res = send(requests.post, f"{iam}/{email}/keys", headers=headers, json={})
+        res = send(requests.post, url, headers=headers, json={})
         if res.status_code != 404:
             break
         print(f"Service account not visible yet, retrying in {delay}s...")
         time.sleep(delay)
     else:
-        res = send(requests.post, f"{iam}/{email}/keys", headers=headers, json={})
+        res = send(requests.post, url, headers=headers, json={})
     check(res)
     key = base64.b64decode(res.json()["privateKeyData"])
     try:
         write_private_file(key_path, key)
-        return key_path
     except PermissionError as err:
         fallback.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         write_private_file(str(fallback), key)
         print(f"Windows refused to write {key_path} ({err.strerror}).\nKey saved here instead: {fallback}")
-        return str(fallback)
+        key_path = str(fallback)
+    if Path(key_path).read_bytes() != key:
+        raise RuntimeError(f"The key file {key_path} was not saved correctly.")
+    print("  ✔ Service account key: done and checked")
+    return key_path
 
 
 def write_private_file(path: str, data: bytes):
@@ -543,27 +632,43 @@ def write_private_file(path: str, data: bytes):
 
 
 def create_firebase_project(project_id: str, display_name: str, headers: dict, key_path: str) -> str:
-    crm = "https://cloudresourcemanager.googleapis.com/v3"
     fb = "https://firebase.googleapis.com/v1beta1"
     su = "https://serviceusage.googleapis.com/v1"
     # Creating the project, enabling its first APIs and creating its key don't name it as the quota project:
     # access to it may not be in effect yet. Only the Firebase APIs need that from a user token.
     creation_headers = {k: v for k, v in headers.items() if k != "x-goog-user-project"}
-    start_operation(f"{crm}/projects", crm, creation_headers,
-                    {"projectId": project_id, "displayName": display_name[:30]})
-    start_operation(f"{su}/projects/{project_id}/services:batchEnable", su, creation_headers,
-                    {"serviceIds": REQUIRED_APIS})
+    ensure("Google Cloud project", lambda: project_exists(project_id, creation_headers),
+           lambda: create_project(project_id, display_name, creation_headers), checks=40)
+    ensure("Google APIs", lambda: apis_enabled(project_id, creation_headers),
+           lambda: start_operation(f"{su}/projects/{project_id}/services:batchEnable", su, creation_headers,
+                                   {"serviceIds": REQUIRED_APIS}))
+
+    accounts = f"https://iam.googleapis.com/v1/projects/{project_id}/serviceAccounts"
+    account_id = setting("SERVICE_ACCOUNT_ID")
+    email = f"{account_id}@{project_id}.iam.gserviceaccount.com"
+    ensure("Service account", lambda: resource_exists(f"{accounts}/{email}", creation_headers),
+           lambda: check(send(requests.post, accounts, headers=creation_headers, json={
+               "accountId": account_id, "serviceAccount": {"displayName": "Firebase Automation"}})), checks=40)
+    ensure("Service account roles", lambda: roles_granted(project_id, email, creation_headers),
+           lambda: grant_roles(project_id, email, creation_headers))
     global PROJECT_KEY
-    PROJECT_KEY = key_path = download_service_account_key(project_id, creation_headers, key_path)
+    PROJECT_KEY = key_path = download_service_account_key(project_id, email, creation_headers, key_path)
+
+    ensure("Firebase on the project", lambda: firebase_added(project_id, headers),
+           lambda: add_firebase_via_api(project_id, fb, headers), checks=40)
+    return key_path
+
+
+def add_firebase_via_api(project_id: str, fb: str, headers: dict):
+    """Add Firebase through the API, or in the browser while the API still refuses this account."""
+    url = f"{fb}/projects/{project_id}:addFirebase"
     try:
-        start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {}, attempts=9)
+        start_operation(url, fb, headers, {}, attempts=9)
     except ProjectAccessDeniedError:
         print("Google's API is still refusing access; adding Firebase in a browser window instead...")
         add_firebase(project_id, SHOTS_DIR)
-        # Covers a browser run that did not finish adding it
-        if not send(requests.get, f"{fb}/projects/{project_id}", headers=headers).ok:
-            start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {})
-    return key_path
+        if not firebase_added(project_id, headers):  # the browser run did not finish adding it
+            start_operation(url, fb, headers, {})
 
 
 def service_account_token(key_path: str) -> str:
@@ -608,6 +713,7 @@ def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
         except OSError:
             time.sleep(0.5)
     else:
+        chrome.terminate()
         raise RuntimeError(f"Chrome did not open port {port}. Close every Chrome window this script opened earlier "
                            "(they keep its profile busy), then run again with the same project ID.")
     options = webdriver.ChromeOptions()
@@ -751,7 +857,9 @@ def add_domains_via_api(project_id: str, domains: list[str], headers: dict) -> l
 
     saved = saved_domains()
     missing = [d for d in domains if d not in saved]
-    if missing:
+    if not missing:
+        print("  ✔ Authorized domains: already done, skipped")
+    else:
         check(send(requests.patch, f"{url}?updateMask=authorizedDomains", attempts=5, headers=headers,
                    json={"authorizedDomains": saved + missing}))
         for _ in range(5):  # read it back: an accepted write is not proof that it was saved
@@ -762,6 +870,7 @@ def add_domains_via_api(project_id: str, domains: list[str], headers: dict) -> l
             time.sleep(3)
         else:
             raise RuntimeError(f"not in the saved domain list: {', '.join(missing)}")
+        print("  ✔ Authorized domains: done and checked")
     return saved
 
 
@@ -796,21 +905,31 @@ def add_domains(driver: webdriver.Chrome, base: str, domains: list[str]):
             raise RuntimeError(f"'{domain}' is not in the saved domain list")
 
 
-def enable_auth(project_id: str, domains: list[str], headers: dict) -> list[str]:
-    """Turn on Anonymous and Google sign-in via the console (no billing needed) and whitelist domains.
-    Returns the authorized domains."""
+def disabled_providers(project_id: str, headers: dict) -> list[str]:
+    """Which of Anonymous and Google sign-in are not on yet, according to Google."""
+    base = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{project_id}"
+    disabled = []
+    for name, path in (("Anonymous", "config"), ("Google", "defaultSupportedIdpConfigs/google.com")):
+        res = send(requests.get, f"{base}/{path}", headers=headers)
+        found = {} if res.status_code == 404 else check(res).json()  # 404: never configured
+        state = found.get("signIn", {}).get("anonymous", {}) if name == "Anonymous" else found
+        if not state.get("enabled"):
+            disabled.append(name)
+    return disabled
+
+
+def enable_providers_in_console(project_id: str, providers: list[str]):
     SHOTS_DIR.mkdir(exist_ok=True)
-    base = AUTH_BASE.format(project_id=project_id)
     driver, chrome = start_browser()
     try:
-        driver.get(f"{base}/providers")
+        wait_for_sign_in(driver, f"{AUTH_BASE.format(project_id=project_id)}/providers")
         time.sleep(6)
         try:
             click_text(driver, "Get started", timeout=3)  # only on a project without Auth yet
             time.sleep(6)
         except LookupError:
             pass
-        for provider in ("Anonymous", "Google"):
+        for provider in providers:
             try:
                 click_text(driver, provider, timeout=3)
             except LookupError:  # once a provider is enabled, the rest sit behind this button
@@ -826,15 +945,34 @@ def enable_auth(project_id: str, domains: list[str], headers: dict) -> list[str]
             click_text(driver, "Save", timeout=5, allow_hidden=True)
             time.sleep(3)
             driver.save_screenshot(str(SHOTS_DIR / f"auth_{provider.lower()}_saved.png"))
-        try:
-            return add_domains_via_api(project_id, domains, headers)
-        except Exception as e:
-            print(f"Could not add the domains through the API ({e}); using the console page instead...")
-            add_domains(driver, base, domains)
-            return domains
     finally:
         driver.quit()
         chrome.terminate()
+
+
+def add_domains_in_console(project_id: str, domains: list[str]):
+    SHOTS_DIR.mkdir(exist_ok=True)
+    base = AUTH_BASE.format(project_id=project_id)
+    driver, chrome = start_browser()
+    try:
+        wait_for_sign_in(driver, f"{base}/settings")
+        add_domains(driver, base, domains)
+    finally:
+        driver.quit()
+        chrome.terminate()
+
+
+def enable_auth(project_id: str, domains: list[str], headers: dict) -> list[str]:
+    """Turn on Anonymous and Google sign-in via the console (no billing needed) and whitelist domains.
+    Opens the browser only for what is missing. Returns the authorized domains."""
+    ensure("Anonymous and Google sign-in", lambda: not disabled_providers(project_id, headers),
+           lambda: enable_providers_in_console(project_id, disabled_providers(project_id, headers)))
+    try:
+        return add_domains_via_api(project_id, domains, headers)
+    except Exception as e:
+        print(f"Could not add the domains through the API ({e}); using the console page instead...")
+        add_domains_in_console(project_id, domains)
+        return domains
 
 
 # ----------------- WEB APP CONFIG -----------------
@@ -861,18 +999,33 @@ def write_web_config(project_id: str, database_url: str, headers: dict, path: Pa
         app_id = wait_operation(fb, res.json()["name"], headers)["response"]["appId"]
     config = check(send(requests.get, f"{apps_url}/{app_id}/config", headers=headers)).json()
     config["databaseURL"] = database_url
+    text = json.dumps(config, indent=2) + "\n"
+    if path.exists() and path.read_text(encoding="utf-8") == text:
+        print("  ✔ Web app config: already done, skipped")
+        return
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
+    if path.read_text(encoding="utf-8") != text:
+        raise RuntimeError(f"The web config {path} was not saved correctly.")
+    print("  ✔ Web app config: done and checked")
 
 
 def find_database_url(project_id: str, headers: dict) -> str:
-    """URL of the existing default database. It differs by region, so ask instead of guessing."""
+    """URL of the existing default database, or "" if there is none. It differs by region, so ask instead of guessing."""
     url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{project_id}/locations/-/instances"
     instances = check(send(requests.get, url, headers=headers)).json().get("instances", [])
     for instance in instances:
         if instance.get("type") == "DEFAULT_DATABASE":
             return instance["databaseUrl"]
-    raise LookupError(f"No default Realtime Database found in {project_id}")
+    return ""
+
+
+def create_database(project_id: str, location: str, headers: dict):
+    url = (f"https://firebasedatabase.googleapis.com/v1beta/projects/{project_id}/locations/{location}/instances"
+           f"?databaseId={project_id}-default-rtdb")
+    res = send(requests.post, url, headers=headers, json={"type": "DEFAULT_DATABASE"})
+    if res.status_code != 409 and "Only one default database" not in res.text:
+        check(res)
 
 
 # ----------------- PROVISIONING -----------------
@@ -957,15 +1110,13 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
                 check(send(requests.post, init_url, headers=target_headers, json={}))
                 get_res = send(requests.get, get_config_url, headers=target_headers)
 
-            authorized_domains = ["localhost", "127.0.0.1"]
-            if get_res.status_code == 200:
-                existing_domains = get_res.json().get("authorizedDomains", [])
-                if existing_domains:
-                    authorized_domains = existing_domains
+            check(get_res)
+            existing_domains = get_res.json().get("authorizedDomains", [])
+            authorized_domains = existing_domains or ["localhost", "127.0.0.1"]
 
             for host in [default_host, extra_host]:
                 if host and host not in authorized_domains:
-                    authorized_domains.append(host)
+                    authorized_domains = authorized_domains + [host]
 
             patch_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/config?updateMask=signIn.anonymous.enabled,authorizedDomains"
             patch_body = {
@@ -973,9 +1124,13 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
                 "authorizedDomains": authorized_domains
             }
 
-            patch_res = send(requests.patch, patch_url, headers=target_headers, json=patch_body)
-            if not patch_res.ok:
-                raise Exception(f"HTTP {patch_res.status_code}: {patch_res.text}")
+            def auth_config_done() -> bool:
+                config = check(send(requests.get, get_config_url, headers=target_headers)).json()
+                return (config.get("signIn", {}).get("anonymous", {}).get("enabled", False)
+                        and set(authorized_domains) <= set(config.get("authorizedDomains", [])))
+
+            ensure("Anonymous sign-in and domains", auth_config_done,
+                   lambda: check(send(requests.patch, patch_url, headers=target_headers, json=patch_body)))
 
             reporter.log_step(step, "SUCCESS", {"authorized_domains": authorized_domains})
             print(f"✔ Anonymous sign-in enabled & domains whitelisted: {', '.join(authorized_domains)}")
@@ -992,21 +1147,18 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
 
         try:
             idp_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs/google.com"
-            check_idp = send(requests.get, idp_url, headers=target_headers)
 
-            idp_payload = {
-                "name": f"projects/{target_project_id}/defaultSupportedIdpConfigs/google.com",
-                "enabled": True
-            }
+            def enable_google():
+                payload = {"name": f"projects/{target_project_id}/defaultSupportedIdpConfigs/google.com", "enabled": True}
+                if resource_exists(idp_url, target_headers):
+                    res = send(requests.patch, f"{idp_url}?updateMask=enabled", headers=target_headers, json=payload)
+                else:
+                    create_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs?idpId=google.com"
+                    res = send(requests.post, create_url, headers=target_headers, json=payload)
+                check(res)
 
-            if check_idp.status_code == 404:
-                create_url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{target_project_id}/defaultSupportedIdpConfigs?idpId=google.com"
-                idp_res = send(requests.post, create_url, headers=target_headers, json=idp_payload)
-            else:
-                idp_res = send(requests.patch, f"{idp_url}?updateMask=enabled", headers=target_headers, json=idp_payload)
-
-            if not idp_res.ok:
-                raise Exception(f"HTTP {idp_res.status_code}: {idp_res.text}")
+            ensure("Google sign-in", lambda: "Google" not in disabled_providers(target_project_id, target_headers),
+                   enable_google)
 
             reporter.log_step(step, "SUCCESS")
             print("✔ Google Sign-in enabled.")
@@ -1034,19 +1186,10 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
     print(f"[4/5] Creating Realtime Database instance in {db_location}...")
 
     try:
-        rtdb_url = f"https://firebasedatabase.googleapis.com/v1beta/projects/{target_project_id}/locations/{db_location}/instances?databaseId={target_project_id}-default-rtdb"
-        rtdb_res = send(requests.post, rtdb_url, headers=target_headers, json={"type": "DEFAULT_DATABASE"})
-
-        db_url = ""
-        if rtdb_res.status_code == 200:
-            db_url = rtdb_res.json().get("databaseUrl", "")
-            print(f"✔ Realtime Database created: {db_url}")
-        elif rtdb_res.status_code == 409 or "Only one default database" in rtdb_res.text:
-            db_url = find_database_url(target_project_id, target_headers)
-            print(f"ℹ Realtime Database already exists for: {target_project_id}")
-        else:
-            raise Exception(f"HTTP {rtdb_res.status_code}: {rtdb_res.text}")
-
+        ensure("Realtime Database", lambda: find_database_url(target_project_id, target_headers),
+               lambda: create_database(target_project_id, db_location, target_headers))
+        db_url = find_database_url(target_project_id, target_headers)
+        print(f"✔ Realtime Database: {db_url}")
         reporter.log_step(step, "SUCCESS", {"database_url": db_url})
     except Exception as e:
         reporter.log_step(step, "FAILED", {"error": str(e)})

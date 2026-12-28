@@ -43,6 +43,8 @@ It asks for the customer's Gmail, name, project ID, region and extra domain. On 
 
 The script lists the existing projects on that Gmail. To resume a failed run, enter its number or project ID. A blank answer creates a new project, which counts toward Google's project limit for the account.
 
+Every step checks Google first. Steps already done are skipped, and new ones are checked after they run, so running again with the same project continues where it stopped.
+
 ## Output
 
 | Item | Location |
