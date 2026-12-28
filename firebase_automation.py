@@ -1041,6 +1041,44 @@ def setup_account(gmail: str, project_id: str | None = None, name: str | None = 
                      access_token=gcloud_access_token(gmail), auth_via_console=True)
 
 
+def list_projects(gmail: str) -> list[dict]:
+    """Active Google Cloud projects `gmail` can access, newest first."""
+    projects, params = [], {"filter": "lifecycleState:ACTIVE"}
+    headers = {"Authorization": f"Bearer {gcloud_access_token(gmail)}"}
+    while True:
+        page = check(requests.get("https://cloudresourcemanager.googleapis.com/v1/projects",
+                                  headers=headers, params=params, timeout=30)).json()
+        projects += page.get("projects", [])
+        if not page.get("nextPageToken"):
+            return sorted(projects, key=lambda p: p.get("createTime", ""), reverse=True)
+        params["pageToken"] = page["nextPageToken"]
+
+
+def ask_project_id(gmail: str) -> str:
+    """Offer the account's existing projects for reuse. Returns a project ID, or "" to generate a new one."""
+    try:
+        projects = list_projects(gmail)
+    except Exception as e:  # the list is a convenience; an ID can still be typed
+        print(f"[Warning] Could not list existing projects: {e}")
+        projects = []
+    if projects:
+        print(f"\nExisting projects on {gmail}, newest first:")
+        for number, project in enumerate(projects, 1):
+            print(f"  {number}. {project['projectId']}  \"{project.get('name', '')}\"  "
+                  f"created {project.get('createTime', '')[:10]}")
+        print("Reuse one only if it is a failed run or belongs to this same customer: setup changes its sign-in "
+              "settings.\nEach new project counts toward Google's limit for this account.")
+    choices = "a number from the list, " if projects else ""
+    while True:
+        answer = ask(f"\nCUSTOMER: Firebase project ({choices}a project ID, or blank = create a new one)",
+                     required=False)
+        if not answer.isdecimal():  # project IDs always start with a letter
+            return answer
+        if 1 <= int(answer) <= len(projects):
+            return projects[int(answer) - 1]["projectId"]
+        print("That number is not in the list.")
+
+
 def run_setup(gmail, project_id, name, region, domain) -> dict:
     """`setup` command: ask for whatever was not passed as a flag."""
     print(ACCOUNTS_HELP)
@@ -1050,7 +1088,9 @@ def run_setup(gmail, project_id, name, region, domain) -> dict:
     gmail = gmail or ask("\nCUSTOMER account: the business owner's Gmail (not your ADMIN Gmail)")
     name = name or ask("\nCUSTOMER: business name, used as the Firebase project name")
     if project_id is None:
-        project_id = ask("\nCUSTOMER: Firebase project ID (blank = generate a new one; to resume a failed run, type its ID)", required=False)
+        if not EMAIL_RE.match(gmail):
+            raise ValueError(f"not a Gmail address: {gmail!r}")  # before the sign-in that listing projects needs
+        project_id = ask_project_id(gmail)
     region = region or ask("\nCUSTOMER: region for the database", setting("RTDB_LOCATION"))
     if domain is None:
         domain = ask("\nCUSTOMER: their own website, if it also needs sign-in (blank = none)", required=False)

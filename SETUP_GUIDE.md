@@ -41,7 +41,7 @@ python3 firebase_automation.py setup
 
 It asks for the customer's Gmail, name, project ID, region and extra domain. On the first run for a Gmail, sign in once in the `gcloud` browser window and once in the Chrome window.
 
-To resume a failed run, enter the same project ID. A blank project ID creates a new project.
+The script lists the existing projects on that Gmail. To resume a failed run, enter its number or project ID. A blank answer creates a new project, which counts toward Google's project limit for the account.
 
 ## Output
 
