@@ -385,6 +385,20 @@ def extract_hostname(url_or_domain: str) -> str:
         return url_or_domain.strip()
 
 
+DOMAIN_RE = re.compile(r"^([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z][a-z0-9-]*[a-z0-9]$")
+
+
+def sign_in_domain(value: str, source: str) -> str:
+    """The hostname to authorize for sign-in, or "" for a blank value. Rejects what can't be a deployed website."""
+    host = extract_hostname(value)
+    if not host or host == "localhost":  # Firebase authorizes localhost in every project
+        return host
+    if not DOMAIN_RE.match(host) or host in ("github.com", "www.github.com"):
+        raise ValueError(f"{source} is '{value}', which is not a website address customers can sign in from. "
+                         "Use the deployed site, e.g. https://my-configurator.example.com")
+    return host
+
+
 # ----------------- GOOGLE APIs -----------------
 class ToSNotAcceptedError(Exception):
     """A fresh Google account/project needs the Cloud terms of service accepted once through
@@ -727,18 +741,28 @@ def try_add_domain(driver: webdriver.Chrome, candidate: str) -> bool:
     return True
 
 
-def add_domains_via_api(project_id: str, domains: list[str], headers: dict):
-    """Whitelist `domains` with the Auth admin API. Works without billing once the console has turned Auth on."""
+def add_domains_via_api(project_id: str, domains: list[str], headers: dict) -> list[str]:
+    """Whitelist `domains` with the Auth admin API and return the list Google has saved. Works without billing
+    once the console has turned Auth on."""
     url = f"https://identitytoolkit.googleapis.com/admin/v2/projects/{project_id}/config"
-    current = check(send(requests.get, url, attempts=5, headers=headers)).json().get("authorizedDomains", [])
-    missing = [d for d in domains if d not in current]
-    if not missing:
-        return
-    res = check(send(requests.patch, f"{url}?updateMask=authorizedDomains", attempts=5, headers=headers,
-                     json={"authorizedDomains": current + missing}))
-    rejected = set(missing) - set(res.json().get("authorizedDomains", []))
-    if rejected:
-        raise RuntimeError(f"not in the saved domain list: {', '.join(sorted(rejected))}")
+
+    def saved_domains() -> list[str]:
+        return check(send(requests.get, url, attempts=5, headers=headers)).json().get("authorizedDomains", [])
+
+    saved = saved_domains()
+    missing = [d for d in domains if d not in saved]
+    if missing:
+        check(send(requests.patch, f"{url}?updateMask=authorizedDomains", attempts=5, headers=headers,
+                   json={"authorizedDomains": saved + missing}))
+        for _ in range(5):  # read it back: an accepted write is not proof that it was saved
+            saved = saved_domains()
+            missing = [d for d in domains if d not in saved]
+            if not missing:
+                break
+            time.sleep(3)
+        else:
+            raise RuntimeError(f"not in the saved domain list: {', '.join(missing)}")
+    return saved
 
 
 def open_authorized_domains(driver: webdriver.Chrome):
@@ -772,8 +796,9 @@ def add_domains(driver: webdriver.Chrome, base: str, domains: list[str]):
             raise RuntimeError(f"'{domain}' is not in the saved domain list")
 
 
-def enable_auth(project_id: str, domains: list[str], headers: dict):
-    """Turn on Anonymous and Google sign-in and whitelist domains, via the console (no billing needed)."""
+def enable_auth(project_id: str, domains: list[str], headers: dict) -> list[str]:
+    """Turn on Anonymous and Google sign-in via the console (no billing needed) and whitelist domains.
+    Returns the authorized domains."""
     SHOTS_DIR.mkdir(exist_ok=True)
     base = AUTH_BASE.format(project_id=project_id)
     driver, chrome = start_browser()
@@ -802,10 +827,11 @@ def enable_auth(project_id: str, domains: list[str], headers: dict):
             time.sleep(3)
             driver.save_screenshot(str(SHOTS_DIR / f"auth_{provider.lower()}_saved.png"))
         try:
-            add_domains_via_api(project_id, domains, headers)
+            return add_domains_via_api(project_id, domains, headers)
         except Exception as e:
             print(f"Could not add the domains through the API ({e}); using the console page instead...")
             add_domains(driver, base, domains)
+            return domains
     finally:
         driver.quit()
         chrome.terminate()
@@ -857,7 +883,7 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
     reporter = AuditReporter(setting("MASTER_RTDB_URL"), os.path.expanduser(setting("MASTER_KEY_PATH")),
                              customer_slug)
 
-    default_host = extract_hostname(setting("CONFIGURATOR_URL"))
+    default_host = sign_in_domain(setting("CONFIGURATOR_URL"), "CONFIGURATOR_URL")
     if not default_host:
         raise ValueError("CONFIGURATOR_URL is not a valid URL. Run 'configure'.")
     config_path = web_config_path(target_project_id, customer_slug)  # fail before creating anything
@@ -865,7 +891,11 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
     repo = setting("REPO_DIR")
     if repo and key_dir.is_relative_to(Path(repo).expanduser().resolve()):
         raise ValueError("KEY_OUTPUT_DIR is inside REPO_DIR; private keys could get committed.")
-    extra_host = extract_hostname(extra_domain_input)
+    extra_host = sign_in_domain(extra_domain_input, "The customer's website")
+    print(f"Domains to authorize for sign-in: {default_host} (your CONFIGURATOR_URL), "
+          f"{extra_host or 'none'} (customer's website)")
+    if default_host == "localhost":
+        print("[Warning] CONFIGURATOR_URL is localhost, so no deployed site is added. Run 'configure' to change it.")
 
     # ----------------------------------------------------
     # STEP 1: AUTHENTICATE WITH TARGET PROJECT
@@ -989,9 +1019,9 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
         reporter.log_step(step, "RUNNING")
         print("[2-3/5] Enabling Anonymous & Google sign-in and domains via the Firebase console...")
         try:
-            enable_auth(target_project_id, [h for h in (default_host, extra_host) if h], target_headers)
-            reporter.log_step(step, "SUCCESS")
-            print("✔ Auth configured in the console.")
+            authorized_domains = enable_auth(target_project_id, authorized_domains, target_headers)
+            reporter.log_step(step, "SUCCESS", {"authorized_domains": authorized_domains})
+            print(f"✔ Auth configured. Authorized domains on {target_project_id}: {', '.join(authorized_domains)}")
         except Exception as e:
             reporter.log_step(step, "FAILED", {"error": str(e)})
             raise
