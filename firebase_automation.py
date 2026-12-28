@@ -49,7 +49,6 @@ import sys
 import time
 import uuid
 import venv
-import webbrowser
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlparse
@@ -99,6 +98,7 @@ def ensure_dependencies():
 ensure_dependencies()
 
 import requests
+from google.auth.exceptions import GoogleAuthError
 from google.auth.transport.requests import Request
 from google.oauth2 import service_account
 from selenium import webdriver
@@ -166,6 +166,7 @@ HELP = {
 
 
 CUSTOMER_GMAIL = ""  # set by setup_account(); names the right account in sign-in messages
+PROJECT_KEY = ""  # set by create_firebase_project(); send() falls back to this project's service account
 
 ACCOUNTS_HELP = """
 Two different Google accounts are used:
@@ -390,76 +391,56 @@ class ToSNotAcceptedError(Exception):
     a browser; the API refuses to do it. We handle this by driving the console (see add_firebase)."""
 
 
+class ProjectAccessDeniedError(Exception):
+    """Google still refuses to let the signed-in account use the project as its quota project."""
+
+
+def quota_project_denied(res: requests.Response) -> bool:
+    # 403 while access propagates, 400 while the new project itself is not visible yet
+    return res.status_code in (400, 403) and "USER_PROJECT_DENIED" in res.text
+
+
 def check(res: requests.Response) -> requests.Response:
     if not res.ok:
+        if quota_project_denied(res):
+            raise ProjectAccessDeniedError(
+                f"Google still refuses access to the project (HTTP {res.status_code}). New access can take several "
+                "minutes. Run again later and enter the SAME project ID to resume; a blank ID creates another "
+                f"project and starts the wait over.\n{res.text}")
         if res.status_code == 400 and "UREQ_TOS_NOT_ACCEPTED" in res.text:
             raise ToSNotAcceptedError(res.text)
         raise Exception(f"HTTP {res.status_code}: {res.text}")
     return res
 
 
-def send(method, url: str, attempts: int = 21, **kwargs) -> requests.Response:
-    """`method` is requests.get/post/patch. When Google says the caller can't use the quota project, wait up to
-    5 minutes for access to propagate, then offer to grant the role, else open the IAM page and offer to retry."""
-    offered_grant = False
-    while True:
-        for attempt in range(1, attempts + 1):
-            res = method(url, timeout=30, **kwargs)
-            if res.status_code != 403 or "USER_PROJECT_DENIED" not in res.text:
-                return res
-            if attempt < attempts:
-                print(f"Waiting for access to the project to take effect ({attempt}/{attempts - 1})...")
-                time.sleep(15)
-        if not sys.stdin.isatty():
+def send(method, url: str, attempts: int = 41, **kwargs) -> requests.Response:
+    """`method` is requests.get/post/patch. A user token needs access to the quota project, which Google can take
+    several minutes to apply to a new project. While it is refused, try the project's own service account, which
+    needs no quota project, and otherwise wait (10 minutes by default)."""
+    for attempt in range(1, attempts + 1):
+        res = method(url, timeout=30, **kwargs)
+        if not quota_project_denied(res):
             return res
-        headers = kwargs.get("headers") or {}
-        project_id = headers.get("x-goog-user-project")
-        if CUSTOMER_GMAIL and project_id and not offered_grant:
-            offered_grant = True
-            if confirm(f"Grant 'Service Usage Consumer' on {project_id} to the CUSTOMER account {CUSTOMER_GMAIL}?"):
-                if grant_service_usage(project_id, CUSTOMER_GMAIL, headers):
-                    continue  # wait again while the new role takes effect
-        open_permission_page(res.text)
-        if not confirm("Retry now? (n stops the run)"):
-            return res
+        own_headers = project_key_headers()
+        if own_headers:
+            own_res = method(url, timeout=30, **{**kwargs, "headers": own_headers})
+            if own_res.status_code not in (401, 403):  # it lacks some roles, and its own can lag too
+                return own_res
+        if attempt < attempts:
+            print(f"Google is still applying access to the new project, checking again in 15s "
+                  f"({attempt}/{attempts - 1})...")
+            time.sleep(15)
+    return res
 
 
-def grant_service_usage(project_id: str, gmail: str, headers: dict) -> bool:
-    """Give `gmail` the role Google's error asks for. Sent without the quota project, which is what is refused."""
-    headers = {k: v for k, v in headers.items() if k != "x-goog-user-project"}
-    crm = f"https://cloudresourcemanager.googleapis.com/v1/projects/{project_id}"
-    res = requests.post(f"{crm}:getIamPolicy", headers=headers, json={}, timeout=30)
-    if res.ok:
-        policy = res.json()
-        role, member = "roles/serviceusage.serviceUsageConsumer", f"user:{gmail}"
-        bindings = policy.setdefault("bindings", [])
-        binding = next((b for b in bindings if b["role"] == role), None)
-        if binding is None:
-            bindings.append({"role": role, "members": [member]})
-        elif member not in binding["members"]:
-            binding["members"].append(member)
-        res = requests.post(f"{crm}:setIamPolicy", headers=headers, json={"policy": policy}, timeout=30)
-    if res.ok:
-        print("Role granted.")
-        return True
-    print(f"Could not grant the role (HTTP {res.status_code}). {gmail} does not appear to manage {project_id}: "
-          "it was probably created by another account, or the ID was mistyped. "
-          "Run again and leave the project ID blank.")
-    return False
-
-
-def open_permission_page(error: str):
-    """Show Google's IAM page from the error, in the Chrome profile the console steps sign in with."""
-    link = re.search(r'https://console\.(?:developers|cloud)\.google\.com/[^"\s]+', error)
-    page = link.group(0) if link else "https://console.cloud.google.com/iam-admin/iam"
-    print(f"\nGoogle is refusing access to this project. Opening:\n  {page}\n"
-          f"1. Sign in as the CUSTOMER account {CUSTOMER_GMAIL} (the project owner), not your ADMIN account.\n"
-          "2. Grant access > add that Gmail with the role 'Service Usage Consumer' > Save.\n"
-          "3. Wait a minute, then answer y below.")
+def project_key_headers() -> dict | None:
+    """Headers for the new project's service account, or None while it has no usable key."""
+    if not PROJECT_KEY:
+        return None
     try:
-        subprocess.Popen([find_chrome(), f"--user-data-dir={PROFILE_DIR}", page])
-    except OSError:
-        webbrowser.open(page)
+        return {"Authorization": f"Bearer {service_account_token(PROJECT_KEY)}", "Content-Type": "application/json"}
+    except GoogleAuthError:  # a new key can be rejected for a short while
+        return None
 
 
 def wait_operation(api_base: str, name: str, headers: dict, timeout: int = 300):
@@ -476,9 +457,9 @@ def wait_operation(api_base: str, name: str, headers: dict, timeout: int = 300):
     raise TimeoutError(f"Operation {name} timed out")
 
 
-def start_operation(url: str, api_base: str, headers: dict, body: dict):
+def start_operation(url: str, api_base: str, headers: dict, body: dict, **send_options):
     """POST a long-running request and wait for it. A 409 means it already exists."""
-    res = send(requests.post, url, headers=headers, json=body)
+    res = send(requests.post, url, headers=headers, json=body, **send_options)
     if res.status_code == 409:
         return
     check(res)
@@ -551,16 +532,24 @@ def create_firebase_project(project_id: str, display_name: str, headers: dict, k
     crm = "https://cloudresourcemanager.googleapis.com/v3"
     fb = "https://firebase.googleapis.com/v1beta1"
     su = "https://serviceusage.googleapis.com/v1"
-    # Creating the project and enabling its first APIs can't be billed to the project itself
-    # (it doesn't exist yet / has Service Usage off). After that it is the quota project:
-    # user tokens otherwise bill calls to a client project with the APIs off.
+    # Creating the project, enabling its first APIs and creating its key don't name it as the quota project:
+    # access to it may not be in effect yet. Only the Firebase APIs need that from a user token.
     creation_headers = {k: v for k, v in headers.items() if k != "x-goog-user-project"}
     start_operation(f"{crm}/projects", crm, creation_headers,
                     {"projectId": project_id, "displayName": display_name[:30]})
     start_operation(f"{su}/projects/{project_id}/services:batchEnable", su, creation_headers,
                     {"serviceIds": REQUIRED_APIS})
-    start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {})
-    return download_service_account_key(project_id, headers, key_path)
+    global PROJECT_KEY
+    PROJECT_KEY = key_path = download_service_account_key(project_id, creation_headers, key_path)
+    try:
+        start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {}, attempts=9)
+    except ProjectAccessDeniedError:
+        print("Google's API is still refusing access; adding Firebase in a browser window instead...")
+        add_firebase(project_id, SHOTS_DIR)
+        # Covers a browser run that did not finish adding it
+        if not send(requests.get, f"{fb}/projects/{project_id}", headers=headers).ok:
+            start_operation(f"{fb}/projects/{project_id}:addFirebase", fb, headers, {})
+    return key_path
 
 
 def service_account_token(key_path: str) -> str:
@@ -570,6 +559,10 @@ def service_account_token(key_path: str) -> str:
     )
     creds.refresh(Request())
     return creds.token
+
+
+def service_account_project(key_path: str) -> str:
+    return json.loads(Path(key_path).read_text(encoding="utf-8")).get("project_id", "")
 
 
 def gcloud_access_token(email: str) -> str:
@@ -600,6 +593,9 @@ def start_browser() -> tuple[webdriver.Chrome, subprocess.Popen]:
             break
         except OSError:
             time.sleep(0.5)
+    else:
+        raise RuntimeError(f"Chrome did not open port {port}. Close every Chrome window this script opened earlier "
+                           "(they keep its profile busy), then run again with the same project ID.")
     options = webdriver.ChromeOptions()
     options.debugger_address = f"127.0.0.1:{port}"
     driver = webdriver.Chrome(options=options)
@@ -860,6 +856,8 @@ def provision(customer_name: str, target_project_id: str, target_key_path: str, 
             "Content-Type": "application/json",
             "x-goog-user-project": target_project_id
         }
+        if target_key_path and service_account_project(target_key_path) == target_project_id:
+            del target_headers["x-goog-user-project"]  # its own project is already the quota project
         reporter.log_step(step, "SUCCESS")
         print("✔ Target project authenticated.")
     except Exception as e:
